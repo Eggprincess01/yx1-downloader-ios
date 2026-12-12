@@ -42,6 +42,15 @@ struct DashboardView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+
+                    if viewModel.allPairedVideos.isEmpty, let debugPreview = viewModel.rawDirDebugPreview {
+                        DisclosureGroup("除錯：主機原始回應預覽") {
+                            Text(debugPreview)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        .font(.caption)
+                    }
                 }
 
                 Section("系統概況") {

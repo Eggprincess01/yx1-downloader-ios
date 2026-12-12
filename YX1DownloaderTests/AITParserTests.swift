@@ -24,6 +24,32 @@ final class AITParserTests: XCTestCase {
         XCTAssertEqual(parsed[1].sizeBytes, 93400000)
     }
 
+    func testParseDirectoryResponseXMLTagsBetweenFields() {
+        let xmlSample = """
+        <?xml version="1.0" encoding="UTF-8" ?>
+        <DCIM>
+          <file>
+            <name>/SD/Normal/F/FILE261212-000001-000224F.TS</name>
+            <format>BAD</format>
+            <size>85524480</size>
+            <attr>RW</attr>
+            <time>2026-12-12 00:00:01</time>
+          </file>
+          <file>
+            <name>/SD/Normal/F/FILE261212-000101-000225F.TS</name>
+            <size>93400000</size>
+            <time>2026-12-12 00:01:01</time>
+          </file>
+        </DCIM>
+        """
+
+        let parsed = AITParser.parseDirectoryResponse(xmlSample)
+        XCTAssertEqual(parsed.count, 2)
+        XCTAssertEqual(parsed[0].sizeBytes, 85524480)
+        XCTAssertEqual(parsed[0].sequenceNumber, "000224")
+        XCTAssertEqual(parsed[1].sequenceNumber, "000225")
+    }
+
     func testDeriveRearPath() {
         let front = "/SD/Normal/F/FILE261212-000001-000224F.TS"
         let rear = AITParser.deriveRearPath(from: front)

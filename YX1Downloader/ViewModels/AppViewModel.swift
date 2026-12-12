@@ -10,6 +10,7 @@ final class AppViewModel: ObservableObject {
     @Published var connectionStatusText: String = "尚未連線"
     @Published var loadedVideoCount: Int = 0
     @Published var errorMessage: String?
+    @Published var rawDirDebugPreview: String?
 
     @Published var allPairedVideos: [PairedVideoItem] = []
     @Published var selectedIds: Set<String> = []
@@ -87,12 +88,21 @@ final class AppViewModel: ObservableObject {
 
         isLoadingList = true
         loadedVideoCount = 0
+        rawDirDebugPreview = nil
         do {
-            let videos = try await client.fetchVideoList(pageSize: 200) { count in
-                Task { @MainActor in
-                    self.loadedVideoCount = count
+            let videos = try await client.fetchVideoList(
+                pageSize: 500,
+                onPageLoaded: { count in
+                    Task { @MainActor in
+                        self.loadedVideoCount = count
+                    }
+                },
+                onFirstRawSample: { preview in
+                    Task { @MainActor in
+                        self.rawDirDebugPreview = preview
+                    }
                 }
-            }
+            )
             allPairedVideos = videos.map { video in
                 if video.camera == .front {
                     return PairedVideoItem(front: video, rear: nil, rearCheckState: .unchecked)

@@ -61,15 +61,16 @@ final class AITClient {
 
     /// 分頁讀取影片清單，避免單次請求過大造成主機負擔
     func fetchVideoList(
-        pageSize: Int = 200,
+        pageSize: Int = 500,
         maxPages: Int = 100,
-        onPageLoaded: ((Int) -> Void)? = nil
+        onPageLoaded: ((Int) -> Void)? = nil,
+        onFirstRawSample: ((String) -> Void)? = nil
     ) async throws -> [VideoFile] {
         var allVideos: [VideoFile] = []
         var seenPaths = Set<String>()
         var offset = 0
 
-        for _ in 0..<maxPages {
+        for pageIndex in 0..<maxPages {
             let urlString = "\(Self.baseURLString)/cgi-bin/Config.cgi?action=dir&format=all&count=\(pageSize)&from=\(offset)&property=Video"
             guard let url = URL(string: urlString) else {
                 throw AITClientError.invalidURL
@@ -88,6 +89,10 @@ final class AITClient {
             }
 
             let rawText = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            if pageIndex == 0 {
+                let preview = String(rawText.prefix(500))
+                onFirstRawSample?("HTTP \(httpResp.statusCode) (\(data.count) bytes):\n\(preview)")
+            }
             let pageItems = AITParser.parseDirectoryResponse(rawText)
 
             var newCount = 0

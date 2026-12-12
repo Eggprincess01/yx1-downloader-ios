@@ -19,30 +19,50 @@ enum AITParser {
         return formatter
     }()
 
-    /// 解析 `Config.cgi?action=dir` 回傳內容（支援純文字或 HTML 包裝，不假設以換行分隔）
+    private static let tagStripRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"<[^>]+>"#, options: [])
+    }()
+
+    private static let fallbackPathRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"(/SD/[^\s<>"']+?\.(?:TS|MP4))"#, options: [.caseInsensitive])
+    }()
+
+    private static let fallbackDateTimeRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})"#, options: [])
+    }()
+
+    private static let fallbackSizeRegex: NSRegularExpression = {
+        try! NSRegularExpression(pattern: #"\b(\d{5,})\b"#, options: [])
+    }()
+
+    /// 解析 `Config.cgi?action=dir` 回傳內容（支援純文字、XML 或 HTML 包裝，不假設以換行分隔）
     static func parseDirectoryResponse(_ raw: String) -> [VideoFile] {
-        let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        let matches = entryRegex.matches(in: raw, options: [], range: nsRange)
+        // 先將 XML/HTML 標籤轉為空白，讓標籤分隔的欄位也能被正規表示式正確匹配
+        let rawRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let normalized = tagStripRegex.stringByReplacingMatches(in: raw, options: [], range: rawRange, withTemplate: " ")
+
+        let nsRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        let matches = entryRegex.matches(in: normalized, options: [], range: nsRange)
 
         var results: [VideoFile] = []
         results.reserveCapacity(matches.count)
 
         for match in matches {
             guard
-                let pathRange = Range(match.range(at: 1), in: raw),
-                let statusRange = Range(match.range(at: 2), in: raw),
-                let sizeRange = Range(match.range(at: 3), in: raw),
-                let permRange = Range(match.range(at: 4), in: raw),
-                let dateRange = Range(match.range(at: 5), in: raw),
-                let timeRange = Range(match.range(at: 6), in: raw)
+                let pathRange = Range(match.range(at: 1), in: normalized),
+                let statusRange = Range(match.range(at: 2), in: normalized),
+                let sizeRange = Range(match.range(at: 3), in: normalized),
+                let permRange = Range(match.range(at: 4), in: normalized),
+                let dateRange = Range(match.range(at: 5), in: normalized),
+                let timeRange = Range(match.range(at: 6), in: normalized)
             else { continue }
 
-            let path = String(raw[pathRange])
-            let statusFlag = String(raw[statusRange])
-            let sizeBytes = Int64(raw[sizeRange]) ?? 0
-            let permissions = String(raw[permRange])
-            let dateString = String(raw[dateRange])
-            let timeString = String(raw[timeRange])
+            let path = String(normalized[pathRange])
+            let statusFlag = String(normalized[statusRange])
+            let sizeBytes = Int64(normalized[sizeRange]) ?? 0
+            let permissions = String(normalized[permRange])
+            let dateString = String(normalized[dateRange])
+            let timeString = String(normalized[timeRange])
 
             guard let recordingStart = dateTimeFormatter.date(from: "\(dateString) \(timeString)") else {
                 continue
@@ -61,6 +81,66 @@ enum AITParser {
                     statusFlag: statusFlag,
                     sizeBytes: sizeBytes,
                     permissions: permissions,
+                    dateString: dateString,
+                    timeString: timeString,
+                    recordingStart: recordingStart,
+                    camera: camera,
+                    category: category,
+                    sequenceNumber: seq
+                )
+            )
+        }
+
+        if !results.isEmpty {
+            return results
+        }
+
+        // Fallback：若欄位順序或屬性標籤不同，改以路徑為錨點擷取大小與日期時間
+        let pathMatches = fallbackPathRegex.matches(in: normalized, options: [], range: nsRange)
+        for (idx, pMatch) in pathMatches.enumerated() {
+            guard let pathRange = Range(pMatch.range(at: 1), in: normalized) else { continue }
+            let path = String(normalized[pathRange])
+            let sliceStart = pathRange.upperBound
+            let sliceEnd: String.Index
+            if idx + 1 < pathMatches.count, let nextRange = Range(pathMatches[idx + 1].range(at: 1), in: normalized) {
+                sliceEnd = nextRange.lowerBound
+            } else {
+                sliceEnd = normalized.index(sliceStart, offsetBy: 180, limitedBy: normalized.endIndex) ?? normalized.endIndex
+            }
+            let window = String(normalized[sliceStart..<sliceEnd])
+            let windowNS = NSRange(window.startIndex..<window.endIndex, in: window)
+
+            guard let dtMatch = fallbackDateTimeRegex.firstMatch(in: window, options: [], range: windowNS),
+                  let dRange = Range(dtMatch.range(at: 1), in: window),
+                  let tRange = Range(dtMatch.range(at: 2), in: window) else {
+                continue
+            }
+
+            let dateString = String(window[dRange])
+            let timeString = String(window[tRange])
+            guard let recordingStart = dateTimeFormatter.date(from: "\(dateString) \(timeString)") else {
+                continue
+            }
+
+            var sizeBytes: Int64 = 0
+            if let sMatch = fallbackSizeRegex.firstMatch(in: window, options: [], range: windowNS),
+               let sRange = Range(sMatch.range(at: 1), in: window) {
+                sizeBytes = Int64(window[sRange]) ?? 0
+            }
+
+            let fileName = (path as NSString).lastPathComponent
+            let (camera, seq) = parseFileNameMetadata(fileName: fileName, path: path)
+            let category: VideoCategory = path.localizedCaseInsensitiveContains("/Event/") || path.localizedCaseInsensitiveContains("/Protect/")
+                ? .event
+                : .normal
+
+            results.append(
+                VideoFile(
+                    path: path,
+                    fileName: fileName,
+                    statusFlag: "",
+                    sizeBytes: sizeBytes,
+                    permissions: "",
                     dateString: dateString,
                     timeString: timeString,
                     recordingStart: recordingStart,
