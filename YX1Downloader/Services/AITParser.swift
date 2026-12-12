@@ -91,15 +91,15 @@ enum AITParser {
             )
         }
 
-        if !results.isEmpty {
-            return results
-        }
+        var seenPaths = Set(results.map(\.path))
 
-        // Fallback：若欄位順序或屬性標籤不同，改以路徑為錨點擷取大小與日期時間
+        // Fallback：針對未被標準格式匹配到的路徑，改以路徑為錨點擷取大小與日期時間
         let pathMatches = fallbackPathRegex.matches(in: normalized, options: [], range: nsRange)
         for (idx, pMatch) in pathMatches.enumerated() {
             guard let pathRange = Range(pMatch.range(at: 1), in: normalized) else { continue }
             let path = String(normalized[pathRange])
+            if seenPaths.contains(path) { continue }
+            seenPaths.insert(path)
             let sliceStart = pathRange.upperBound
             let sliceEnd: String.Index
             if idx + 1 < pathMatches.count, let nextRange = Range(pathMatches[idx + 1].range(at: 1), in: normalized) {
