@@ -4,12 +4,13 @@ import UIKit
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var tasks: [DownloadTaskItem] = []
-    @Published var maxConcurrency: Int = 6 {
+    @Published var maxConcurrency: Int = 4 {
         didSet {
             scheduleNextIfNeeded()
         }
     }
-    @Published var segmentsPerFile: Int = 2
+    /// 預設關閉單檔分段（1 段），需要時再由使用者手動開啟
+    @Published var segmentsPerFile: Int = 1
     @Published private(set) var detectedRangeSupport: Bool?
     @Published private(set) var totalSpeedBytesPerSec: Double = 0
 
@@ -21,13 +22,15 @@ final class DownloadManager: NSObject, ObservableObject {
     private var lastSampleTime: [String: Date] = [:]
     private var speedTimer: Timer?
     private let client = AITClient()
+    private var rangeProbeTask: Task<Bool, Never>?
 
     override init() {
         super.init()
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.timeoutIntervalForRequest = 20
+        // 主機可能排隊處理多條連線，放寬閒置逾時避免排隊中的連線被誤判失敗
+        config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
         config.httpMaximumConnectionsPerHost = 16
         config.networkServiceType = .responsiveData
@@ -270,9 +273,17 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func runSegmentedDownload(itemId: String, video: VideoFile, expectedSize: Int64) async {
         // 首次先探測一次主機是否支援 HTTP 206
+        // 只探測一次，避免多個任務同時對主機送出探測請求
         if detectedRangeSupport == nil {
-            let probe = await client.probeHTTPRange(for: video)
-            detectedRangeSupport = probe.supportsRange
+            if rangeProbeTask == nil {
+                let probeClient = client
+                rangeProbeTask = Task {
+                    await probeClient.probeHTTPRange(for: video).supportsRange
+                }
+            }
+            if let probeTask = rangeProbeTask {
+                detectedRangeSupport = await probeTask.value
+            }
         }
 
         if detectedRangeSupport == false {
@@ -377,9 +388,12 @@ final class DownloadManager: NSObject, ObservableObject {
             rangeTasks.removeValue(forKey: itemId)
             if let idx = tasks.firstIndex(where: { $0.id == itemId }),
                tasks[idx].status == .downloading {
-                tasks[idx].status = .failed(error.localizedDescription)
-                tasks[idx].speedBytesPerSec = 0
-                scheduleNextIfNeeded()
+                // 分段下載失敗時不直接判定失敗，自動改用單一連線重新下載整個檔案
+                tasks[idx].downloadedBytes = 0
+                tasks[idx].resumeData = nil
+                lastSampleBytes[itemId] = 0
+                lastSampleTime[itemId] = Date()
+                startSingleStreamTask(item: tasks[idx])
             }
         }
     }
