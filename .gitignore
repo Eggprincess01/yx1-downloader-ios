@@ -1,0 +1,7 @@
+# Xcode / macOS
+.DS_Store
+*.xcodeproj
+build/
+Payload/
+*.ipa
+DerivedData/
