@@ -4,28 +4,33 @@ import UIKit
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var tasks: [DownloadTaskItem] = []
-    @Published var maxConcurrency: Int = 2 {
+    @Published var maxConcurrency: Int = 6 {
         didSet {
             scheduleNextIfNeeded()
         }
     }
+    @Published var segmentsPerFile: Int = 2
+    @Published private(set) var detectedRangeSupport: Bool?
     @Published private(set) var totalSpeedBytesPerSec: Double = 0
-    @Published private(set) var benchmarkResults: [BenchmarkResult] = []
-    @Published private(set) var isRunningBenchmark: Bool = false
 
     private var urlSession: URLSession!
     private var activeTasks: [Int: String] = [:] // URLSessionTask.taskIdentifier -> taskItem.id
     private var sessionTasks: [String: URLSessionDownloadTask] = [:]
+    private var rangeTasks: [String: Task<Void, Never>] = [:]
     private var lastSampleBytes: [String: Int64] = [:]
     private var lastSampleTime: [String: Date] = [:]
     private var speedTimer: Timer?
+    private let client = AITClient()
 
     override init() {
         super.init()
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 600
-        config.httpMaximumConnectionsPerHost = 8
+        config.httpMaximumConnectionsPerHost = 16
+        config.networkServiceType = .responsiveData
         config.waitsForConnectivity = false
         self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
@@ -130,17 +135,25 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause(taskId: String) {
         guard let index = tasks.firstIndex(where: { $0.id == taskId }),
-              tasks[index].status == .downloading,
-              let dlTask = sessionTasks[taskId] else { return }
+              tasks[index].status == .downloading else { return }
 
         tasks[index].status = .paused
         tasks[index].speedBytesPerSec = 0
-        dlTask.cancel { [weak self] resumeData in
-            Task { @MainActor in
-                guard let self, let idx = self.tasks.firstIndex(where: { $0.id == taskId }) else { return }
-                self.tasks[idx].resumeData = resumeData
-                self.sessionTasks.removeValue(forKey: taskId)
-                self.scheduleNextIfNeeded()
+
+        if let rangeTask = rangeTasks.removeValue(forKey: taskId) {
+            rangeTask.cancel()
+            scheduleNextIfNeeded()
+            return
+        }
+
+        if let dlTask = sessionTasks[taskId] {
+            dlTask.cancel { [weak self] resumeData in
+                Task { @MainActor in
+                    guard let self, let idx = self.tasks.firstIndex(where: { $0.id == taskId }) else { return }
+                    self.tasks[idx].resumeData = resumeData
+                    self.sessionTasks.removeValue(forKey: taskId)
+                    self.scheduleNextIfNeeded()
+                }
             }
         }
     }
@@ -175,6 +188,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func cancel(taskId: String) {
         guard let index = tasks.firstIndex(where: { $0.id == taskId }) else { return }
+        rangeTasks.removeValue(forKey: taskId)?.cancel()
         sessionTasks[taskId]?.cancel()
         sessionTasks.removeValue(forKey: taskId)
         tasks[index].status = .cancelled
@@ -223,7 +237,21 @@ final class DownloadManager: NSObject, ObservableObject {
         tasks[index].status = .downloading
         lastSampleBytes[item.id] = item.downloadedBytes
         lastSampleTime[item.id] = Date()
+        startSpeedTimerIfNeeded()
 
+        if segmentsPerFile > 1 && item.totalBytes >= 4_194_304 && detectedRangeSupport != false {
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.runSegmentedDownload(itemId: item.id, video: item.video, expectedSize: item.totalBytes)
+            }
+            rangeTasks[item.id] = task
+            return
+        }
+
+        startSingleStreamTask(item: item)
+    }
+
+    private func startSingleStreamTask(item: DownloadTaskItem) {
         let dlTask: URLSessionDownloadTask
         if let resumeData = item.resumeData {
             dlTask = urlSession.downloadTask(withResumeData: resumeData)
@@ -236,7 +264,198 @@ final class DownloadManager: NSObject, ObservableObject {
         activeTasks[dlTask.taskIdentifier] = item.id
         sessionTasks[item.id] = dlTask
         dlTask.resume()
-        startSpeedTimerIfNeeded()
+    }
+
+    // MARK: - P1 HTTP Range Multi-Segment Download
+
+    private func runSegmentedDownload(itemId: String, video: VideoFile, expectedSize: Int64) async {
+        // 首次先探測一次主機是否支援 HTTP 206
+        if detectedRangeSupport == nil {
+            let probe = await client.probeHTTPRange(for: video)
+            detectedRangeSupport = probe.supportsRange
+        }
+
+        if detectedRangeSupport == false {
+            guard let idx = tasks.firstIndex(where: { $0.id == itemId }),
+                  tasks[idx].status == .downloading else { return }
+            rangeTasks.removeValue(forKey: itemId)
+            startSingleStreamTask(item: tasks[idx])
+            return
+        }
+
+        let segCount = max(2, segmentsPerFile)
+        let chunkSize = expectedSize / Int64(segCount)
+        var ranges: [(index: Int, start: Int64, end: Int64)] = []
+        for i in 0..<segCount {
+            let start = Int64(i) * chunkSize
+            let end = (i == segCount - 1) ? (expectedSize - 1) : (start + chunkSize - 1)
+            ranges.append((i, start, end))
+        }
+
+        let workDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let progressTracker = SegmentProgressTracker(count: segCount)
+
+        do {
+            try await withThrowingTaskGroup(of: (Int, URL).self) { group in
+                for seg in ranges {
+                    let partURL = workDir.appendingPathComponent("part_\(seg.index).ts")
+                    group.addTask { [urlSession] in
+                        try await Self.downloadSegmentWithRetry(
+                            session: urlSession!,
+                            url: video.downloadURL,
+                            start: seg.start,
+                            end: seg.end,
+                            partURL: partURL,
+                            maxRetries: 3
+                        ) { bytesForSeg in
+                            let totalNow = await progressTracker.update(index: seg.index, bytes: bytesForSeg)
+                            await MainActor.run {
+                                if let idx = self.tasks.firstIndex(where: { $0.id == itemId }) {
+                                    self.tasks[idx].downloadedBytes = totalNow
+                                }
+                            }
+                        }
+                        return (seg.index, partURL)
+                    }
+                }
+
+                var parts: [(Int, URL)] = []
+                for try await result in group {
+                    parts.append(result)
+                }
+                parts.sort { $0.0 < $1.0 }
+
+                let destURL = Self.destinationURL(for: video)
+                try FileManager.default.createDirectory(
+                    at: destURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                FileManager.default.createFile(atPath: destURL.path, contents: nil)
+                let outHandle = try FileHandle(forWritingTo: destURL)
+                defer { try? outHandle.close() }
+
+                for (_, partURL) in parts {
+                    let inHandle = try FileHandle(forReadingFrom: partURL)
+                    while true {
+                        let chunk = inHandle.readData(ofLength: 524_288)
+                        if chunk.isEmpty { break }
+                        outHandle.write(chunk)
+                    }
+                    try? inHandle.close()
+                }
+
+                let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)
+                let actualSize = (attrs[.size] as? Int64) ?? 0
+                guard actualSize == expectedSize else {
+                    try? FileManager.default.removeItem(at: destURL)
+                    throw NSError(
+                        domain: "YX1Downloader",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "合併後大小不符 (\(actualSize)/\(expectedSize))"]
+                    )
+                }
+
+                try? FileManager.default.removeItem(at: workDir)
+                rangeTasks.removeValue(forKey: itemId)
+                if let idx = tasks.firstIndex(where: { $0.id == itemId }) {
+                    tasks[idx].downloadedBytes = actualSize
+                    tasks[idx].localURL = destURL
+                    tasks[idx].status = .completed
+                    tasks[idx].speedBytesPerSec = 0
+                }
+                scheduleNextIfNeeded()
+            }
+        } catch is CancellationError {
+            try? FileManager.default.removeItem(at: workDir)
+        } catch {
+            try? FileManager.default.removeItem(at: workDir)
+            rangeTasks.removeValue(forKey: itemId)
+            if let idx = tasks.firstIndex(where: { $0.id == itemId }),
+               tasks[idx].status == .downloading {
+                tasks[idx].status = .failed(error.localizedDescription)
+                tasks[idx].speedBytesPerSec = 0
+                scheduleNextIfNeeded()
+            }
+        }
+    }
+
+    private nonisolated static func downloadSegmentWithRetry(
+        session: URLSession,
+        url: URL,
+        start: Int64,
+        end: Int64,
+        partURL: URL,
+        maxRetries: Int,
+        onBytes: @escaping @Sendable (Int64) async -> Void
+    ) async throws {
+        var lastError: Error?
+        let expectedLen = end - start + 1
+
+        for attempt in 0..<maxRetries {
+            do {
+                try Task.checkCancellation()
+                if FileManager.default.fileExists(atPath: partURL.path) {
+                    try FileManager.default.removeItem(at: partURL)
+                }
+                FileManager.default.createFile(atPath: partURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: partURL)
+                defer { try? handle.close() }
+
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+
+                let (asyncBytes, response) = try await session.bytes(for: request)
+                guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 206 else {
+                    throw NSError(
+                        domain: "YX1Downloader",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "未回傳 HTTP 206 分段回應"]
+                    )
+                }
+
+                var buffer = Data()
+                buffer.reserveCapacity(131_072)
+                var received: Int64 = 0
+
+                for try await byte in asyncBytes {
+                    try Task.checkCancellation()
+                    buffer.append(byte)
+                    received += 1
+                    if buffer.count >= 65_536 {
+                        handle.write(buffer)
+                        buffer.removeAll(keepingCapacity: true)
+                        await onBytes(received)
+                    }
+                }
+                if !buffer.isEmpty {
+                    handle.write(buffer)
+                    await onBytes(received)
+                }
+
+                guard received == expectedLen else {
+                    throw NSError(
+                        domain: "YX1Downloader",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "分段不完整 (\(received)/\(expectedLen))"]
+                    )
+                }
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                if attempt + 1 < maxRetries {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
+        }
+        throw lastError ?? NSError(domain: "YX1Downloader", code: -4, userInfo: nil)
     }
 
     // MARK: - Speed Sampling
@@ -286,6 +505,20 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 }
 
+private actor SegmentProgressTracker {
+    private var perSegment: [Int64]
+
+    init(count: Int) {
+        self.perSegment = Array(repeating: 0, count: count)
+    }
+
+    func update(index: Int, bytes: Int64) -> Int64 {
+        guard index >= 0 && index < perSegment.count else { return 0 }
+        perSegment[index] = bytes
+        return perSegment.reduce(0, +)
+    }
+}
+
 // MARK: - URLSessionDownloadDelegate
 
 extension DownloadManager: URLSessionDownloadDelegate {
@@ -313,7 +546,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
         didFinishDownloadingTo location: URL
     ) {
         let taskId = downloadTask.taskIdentifier
-        // 先同步將暫存檔移到安全暫存位置，避免系統在 async 切換前清理
         let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ts")
         let moveSuccess: Bool
         do {
@@ -353,7 +585,6 @@ extension DownloadManager: URLSessionDownloadDelegate {
             let actualSize = (attrs?[.size] as? Int64) ?? 0
             let expectedSize = self.tasks[idx].totalBytes
 
-            // 完整性驗證：比對實際位元組數，未完整不得標記為成功
             if expectedSize > 0 && actualSize != expectedSize {
                 try? FileManager.default.removeItem(at: tempCopy)
                 self.tasks[idx].status = .failed("檔案不完整 (\(actualSize)/\(expectedSize) bytes)")

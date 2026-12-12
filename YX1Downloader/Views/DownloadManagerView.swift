@@ -4,7 +4,8 @@ struct DownloadManagerView: View {
     @EnvironmentObject var viewModel: AppViewModel
     @ObservedObject private var manager: DownloadManager
 
-    private let concurrencyOptions = [1, 2, 3, 4, 6, 8]
+    private let concurrencyOptions = [1, 2, 4, 6, 8, 10, 12]
+    private let segmentOptions = [1, 2, 4]
 
     init() {
         // Placeholder; replaced by environmentObject in body via viewModel.downloadManager
@@ -12,13 +13,18 @@ struct DownloadManagerView: View {
     }
 
     var body: some View {
-        DownloadManagerContent(manager: viewModel.downloadManager, concurrencyOptions: concurrencyOptions)
+        DownloadManagerContent(
+            manager: viewModel.downloadManager,
+            concurrencyOptions: concurrencyOptions,
+            segmentOptions: segmentOptions
+        )
     }
 }
 
 private struct DownloadManagerContent: View {
     @ObservedObject var manager: DownloadManager
     let concurrencyOptions: [Int]
+    let segmentOptions: [Int]
 
     var body: some View {
         NavigationStack {
@@ -49,10 +55,29 @@ private struct DownloadManagerContent: View {
 
                     Picker("同時下載數量", selection: $manager.maxConcurrency) {
                         ForEach(concurrencyOptions, id: \.self) { count in
-                            Text("\(count) 個").tag(count)
+                            Text("\(count)").tag(count)
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("單檔分段（HTTP Range 206）")
+                                .font(.caption)
+                            Spacer()
+                            if let supported = manager.detectedRangeSupport {
+                                Text(supported ? "主機支援 206" : "不支援（自動單段）")
+                                    .font(.caption2)
+                                    .foregroundStyle(supported ? .green : .orange)
+                            }
+                        }
+                        Picker("單檔分段", selection: $manager.segmentsPerFile) {
+                            ForEach(segmentOptions, id: \.self) { seg in
+                                Text(seg == 1 ? "關閉 (1段)" : "\(seg) 段").tag(seg)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
 
                     if manager.failedCount > 0 {
                         Button("全部失敗重試") {
