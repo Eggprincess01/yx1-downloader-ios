@@ -15,6 +15,7 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var totalSpeedBytesPerSec: Double = 0
 
     private var urlSession: URLSession!
+    private var rangeSession: URLSession!
     private var activeTasks: [Int: String] = [:] // URLSessionTask.taskIdentifier -> taskItem.id
     private var sessionTasks: [String: URLSessionDownloadTask] = [:]
     private var rangeTasks: [String: Task<Void, Never>] = [:]
@@ -36,6 +37,17 @@ final class DownloadManager: NSObject, ObservableObject {
         config.networkServiceType = .responsiveData
         config.waitsForConnectivity = false
         self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+
+        let rangeConfig = URLSessionConfiguration.ephemeral
+        rangeConfig.urlCache = nil
+        rangeConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        // 分段請求用較短的 15 秒卡頓偵測，避免在 99% 時卡住一整分鐘
+        rangeConfig.timeoutIntervalForRequest = 15
+        rangeConfig.timeoutIntervalForResource = 300
+        rangeConfig.httpMaximumConnectionsPerHost = 16
+        rangeConfig.networkServiceType = .responsiveData
+        rangeConfig.waitsForConnectivity = false
+        self.rangeSession = URLSession(configuration: rangeConfig)
     }
 
     // MARK: - Storage Paths
@@ -312,14 +324,14 @@ final class DownloadManager: NSObject, ObservableObject {
             try await withThrowingTaskGroup(of: (Int, URL).self) { group in
                 for seg in ranges {
                     let partURL = workDir.appendingPathComponent("part_\(seg.index).ts")
-                    group.addTask { [urlSession] in
+                    group.addTask { [rangeSession] in
                         try await Self.downloadSegmentWithRetry(
-                            session: urlSession!,
+                            session: rangeSession!,
                             url: video.downloadURL,
                             start: seg.start,
                             end: seg.end,
                             partURL: partURL,
-                            maxRetries: 6
+                            maxRetries: 8
                         ) { bytesForSeg in
                             let totalNow = await progressTracker.update(index: seg.index, bytes: bytesForSeg)
                             await MainActor.run {
@@ -339,37 +351,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 parts.sort { $0.0 < $1.0 }
 
                 let destURL = Self.destinationURL(for: video)
-                try FileManager.default.createDirectory(
-                    at: destURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try FileManager.default.removeItem(at: destURL)
-                }
-                FileManager.default.createFile(atPath: destURL.path, contents: nil)
-                let outHandle = try FileHandle(forWritingTo: destURL)
-                defer { try? outHandle.close() }
-
-                for (_, partURL) in parts {
-                    let inHandle = try FileHandle(forReadingFrom: partURL)
-                    while true {
-                        let chunk = inHandle.readData(ofLength: 524_288)
-                        if chunk.isEmpty { break }
-                        outHandle.write(chunk)
-                    }
-                    try? inHandle.close()
-                }
-
-                let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)
-                let actualSize = (attrs[.size] as? Int64) ?? 0
-                guard actualSize == expectedSize else {
-                    try? FileManager.default.removeItem(at: destURL)
-                    throw NSError(
-                        domain: "YX1Downloader",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "合併後大小不符 (\(actualSize)/\(expectedSize))"]
-                    )
-                }
+                let actualSize = try await Task.detached(priority: .utility) {
+                    try Self.mergeParts(parts: parts, destURL: destURL, expectedSize: expectedSize)
+                }.value
 
                 try? FileManager.default.removeItem(at: workDir)
                 rangeTasks.removeValue(forKey: itemId)
@@ -396,6 +380,50 @@ final class DownloadManager: NSObject, ObservableObject {
                 startSingleStreamTask(item: tasks[idx])
             }
         }
+    }
+
+    private nonisolated static func mergeParts(
+        parts: [(Int, URL)],
+        destURL: URL,
+        expectedSize: Int64
+    ) throws -> Int64 {
+        try FileManager.default.createDirectory(
+            at: destURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try FileManager.default.removeItem(at: destURL)
+        }
+        FileManager.default.createFile(atPath: destURL.path, contents: nil)
+        do {
+            let outHandle = try FileHandle(forWritingTo: destURL)
+            for (_, partURL) in parts {
+                let inHandle = try FileHandle(forReadingFrom: partURL)
+                while true {
+                    let chunk = inHandle.readData(ofLength: 1_048_576)
+                    if chunk.isEmpty { break }
+                    outHandle.write(chunk)
+                }
+                try? inHandle.close()
+            }
+            try outHandle.synchronize()
+            try outHandle.close()
+        } catch {
+            try? FileManager.default.removeItem(at: destURL)
+            throw error
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: destURL.path)
+        let actualSize = (attrs[.size] as? Int64) ?? 0
+        guard actualSize == expectedSize else {
+            try? FileManager.default.removeItem(at: destURL)
+            throw NSError(
+                domain: "YX1Downloader",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "合併後大小不符 (\(actualSize)/\(expectedSize))"]
+            )
+        }
+        return actualSize
     }
 
     private nonisolated static func downloadSegmentWithRetry(
@@ -454,13 +482,15 @@ final class DownloadManager: NSObject, ObservableObject {
                 }
 
                 // 確認主機回傳的起點正確，避免資料錯位造成影片損毀
-                if let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range"),
-                   !contentRange.replacingOccurrences(of: " ", with: "").hasPrefix("bytes\(curStart)-") {
-                    throw NSError(
-                        domain: "YX1Downloader",
-                        code: -5,
-                        userInfo: [NSLocalizedDescriptionKey: "主機回傳分段起點不符 (\(contentRange))"]
-                    )
+                if let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range") {
+                    let normalizedCR = contentRange.lowercased().replacingOccurrences(of: " ", with: "")
+                    if !normalizedCR.hasPrefix("bytes\(curStart)-") {
+                        throw NSError(
+                            domain: "YX1Downloader",
+                            code: -5,
+                            userInfo: [NSLocalizedDescriptionKey: "主機回傳分段起點不符 (\(contentRange))"]
+                        )
+                    }
                 }
 
                 for try await byte in asyncBytes {
