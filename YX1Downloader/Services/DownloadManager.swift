@@ -319,7 +319,7 @@ final class DownloadManager: NSObject, ObservableObject {
                             start: seg.start,
                             end: seg.end,
                             partURL: partURL,
-                            maxRetries: 3
+                            maxRetries: 6
                         ) { bytesForSeg in
                             let totalNow = await progressTracker.update(index: seg.index, bytes: bytesForSeg)
                             await MainActor.run {
@@ -407,22 +407,42 @@ final class DownloadManager: NSObject, ObservableObject {
         maxRetries: Int,
         onBytes: @escaping @Sendable (Int64) async -> Void
     ) async throws {
-        var lastError: Error?
         let expectedLen = end - start + 1
+        var lastError: Error?
 
-        for attempt in 0..<maxRetries {
+        // 分段檔只建立一次；斷線後從「已寫入的位置」接續，不再整段重來
+        if FileManager.default.fileExists(atPath: partURL.path) {
+            try FileManager.default.removeItem(at: partURL)
+        }
+        FileManager.default.createFile(atPath: partURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: partURL)
+        defer { try? handle.close() }
+
+        var written: Int64 = 0          // 已確實寫入磁碟的位元組數
+        var failuresWithoutProgress = 0 // 連續「沒有任何進度」的失敗次數
+
+        func flush(_ buffer: inout Data) {
+            guard !buffer.isEmpty else { return }
+            // 絕不寫超過該分段應有長度（防止主機多送資料）
+            let allowed = Int(min(Int64(buffer.count), expectedLen - written))
+            if allowed > 0 {
+                handle.write(buffer.prefix(allowed))
+                written += Int64(allowed)
+            }
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        while written < expectedLen {
+            try Task.checkCancellation()
+            let writtenBeforeAttempt = written
+            let curStart = start + written
+            var buffer = Data()
+            buffer.reserveCapacity(131_072)
+
             do {
-                try Task.checkCancellation()
-                if FileManager.default.fileExists(atPath: partURL.path) {
-                    try FileManager.default.removeItem(at: partURL)
-                }
-                FileManager.default.createFile(atPath: partURL.path, contents: nil)
-                let handle = try FileHandle(forWritingTo: partURL)
-                defer { try? handle.close() }
-
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
-                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                request.setValue("bytes=\(curStart)-\(end)", forHTTPHeaderField: "Range")
 
                 let (asyncBytes, response) = try await session.bytes(for: request)
                 guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 206 else {
@@ -433,43 +453,53 @@ final class DownloadManager: NSObject, ObservableObject {
                     )
                 }
 
-                var buffer = Data()
-                buffer.reserveCapacity(131_072)
-                var received: Int64 = 0
-
-                for try await byte in asyncBytes {
-                    try Task.checkCancellation()
-                    buffer.append(byte)
-                    received += 1
-                    if buffer.count >= 65_536 {
-                        handle.write(buffer)
-                        buffer.removeAll(keepingCapacity: true)
-                        await onBytes(received)
-                    }
-                }
-                if !buffer.isEmpty {
-                    handle.write(buffer)
-                    await onBytes(received)
-                }
-
-                guard received == expectedLen else {
+                // 確認主機回傳的起點正確，避免資料錯位造成影片損毀
+                if let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range"),
+                   !contentRange.replacingOccurrences(of: " ", with: "").hasPrefix("bytes\(curStart)-") {
                     throw NSError(
                         domain: "YX1Downloader",
-                        code: -3,
-                        userInfo: [NSLocalizedDescriptionKey: "分段不完整 (\(received)/\(expectedLen))"]
+                        code: -5,
+                        userInfo: [NSLocalizedDescriptionKey: "主機回傳分段起點不符 (\(contentRange))"]
                     )
                 }
-                return
+
+                for try await byte in asyncBytes {
+                    buffer.append(byte)
+                    if buffer.count >= 65_536 || written + Int64(buffer.count) >= expectedLen {
+                        flush(&buffer)
+                        await onBytes(written)
+                        if written >= expectedLen { break }
+                    }
+                }
+                flush(&buffer)
+                await onBytes(written)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                // 斷線前已收到的資料仍是正確的，先寫入再重試
+                flush(&buffer)
+                await onBytes(written)
                 lastError = error
-                if attempt + 1 < maxRetries {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
+                if (error as NSError).code == -5 { throw error }
             }
+
+            if written >= expectedLen { return }
+
+            if written > writtenBeforeAttempt {
+                failuresWithoutProgress = 0
+            } else {
+                failuresWithoutProgress += 1
+            }
+            if failuresWithoutProgress >= maxRetries {
+                throw lastError ?? NSError(
+                    domain: "YX1Downloader",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "分段不完整 (\(written)/\(expectedLen))"]
+                )
+            }
+            let backoff = UInt64(min(2.0, 0.3 * Double(failuresWithoutProgress + 1)) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: backoff)
         }
-        throw lastError ?? NSError(domain: "YX1Downloader", code: -4, userInfo: nil)
     }
 
     // MARK: - Speed Sampling
