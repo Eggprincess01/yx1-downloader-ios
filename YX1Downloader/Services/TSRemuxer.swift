@@ -291,16 +291,23 @@ enum TSRemuxer {
                 mReserved: 0
             )
             var aDesc: CMAudioFormatDescription?
-            if CMAudioFormatDescriptionCreate(
-                allocator: kCFAllocatorDefault,
-                asbd: &asbd,
-                layoutSize: 0,
-                layout: nil,
-                magicCookieSize: 0,
-                magicCookie: nil,
-                extensions: nil,
-                formatDescriptionOut: &aDesc
-            ) == noErr, let aDesc {
+            let srIdx = Self.adtsSampleRates.firstIndex(of: firstAudio.sampleRate) ?? 4
+            let ascByte1 = UInt8(((firstAudio.profile & 0x1F) << 3) | UInt32((srIdx >> 1) & 0x07))
+            let ascByte2 = UInt8(((srIdx & 0x01) << 7) | (Int(firstAudio.channels & 0x0F) << 3))
+            let magicCookieBytes: [UInt8] = [ascByte1, ascByte2]
+            let createStatus = magicCookieBytes.withUnsafeBytes { cookieBuf in
+                CMAudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault,
+                    asbd: &asbd,
+                    layoutSize: 0,
+                    layout: nil,
+                    magicCookieSize: cookieBuf.count,
+                    magicCookie: cookieBuf.baseAddress,
+                    extensions: nil,
+                    formatDescriptionOut: &aDesc
+                )
+            }
+            if createStatus == noErr, let aDesc {
                 let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aDesc)
                 aInput.expectsMediaDataInRealTime = false
                 if writer.canAdd(aInput) {
@@ -336,6 +343,10 @@ enum TSRemuxer {
             if writeVideo {
                 let unit = accessUnits[vIdx]
                 while !input.isReadyForMoreMediaData {
+                    if writer.status != .writing {
+                        try? FileManager.default.removeItem(at: tempOut)
+                        throw TSRemuxError.writerFailed(writer.error?.localizedDescription ?? "寫入視訊中斷")
+                    }
                     usleep(500)
                 }
 
@@ -408,6 +419,10 @@ enum TSRemuxer {
             } else if let aInput = audioInput, let aDesc = audioFormatDesc {
                 let sample = audioSamples[aIdx]
                 while !aInput.isReadyForMoreMediaData {
+                    if writer.status != .writing {
+                        try? FileManager.default.removeItem(at: tempOut)
+                        throw TSRemuxError.writerFailed(writer.error?.localizedDescription ?? "寫入音訊中斷")
+                    }
                     usleep(500)
                 }
 

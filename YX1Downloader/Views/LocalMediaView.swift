@@ -79,10 +79,10 @@ struct LocalMediaView: View {
         remuxStatusMessage = "正在無損轉封裝 \(lens.displayName) MP4（保留原始 TS）..."
         do {
             let mp4URL: URL
-            if let existingMP4 {
-                mp4URL = existingMP4
+            if let tsURL {
+                mp4URL = try await TSRemuxer.remuxToMP4(tsURL: tsURL)
             } else {
-                mp4URL = try await TSRemuxer.remuxToMP4(tsURL: targetTS)
+                mp4URL = targetTS
             }
             try await TSRemuxer.saveMP4ToPhotos(mp4URL: mp4URL)
             viewModel.reloadLocalMedia()
