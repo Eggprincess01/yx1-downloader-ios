@@ -30,6 +30,7 @@ final class AppViewModel: ObservableObject {
 
     @Published var allPairedVideos: [PairedVideoItem] = []
     @Published var selectedIds: Set<String> = []
+    @Published var selectedFilePaths: Set<String> = []
 
     // 篩選條件（預設不啟用時間篩選，載入後直接顯示全部影片）
     @Published var isTimeFilterEnabled: Bool = false
@@ -80,13 +81,39 @@ final class AppViewModel: ObservableObject {
                 includeOverlapping: includeOverlapping
             )
         }
-        return list
+        // 最新影片排在最上面（與官方 APP 一致）
+        return list.sorted { $0.recordingStart > $1.recordingStart }
+    }
+
+    /// 展開為「前、後、前、後」獨立列表項目（依目前鏡頭篩選與排序）
+    var flattenedBrowserVideos: [VideoFile] {
+        var result: [VideoFile] = []
+        for item in filteredVideos {
+            switch cameraMode {
+            case .both:
+                if let front = item.front { result.append(front) }
+                if let rear = item.rear { result.append(rear) }
+            case .frontOnly:
+                if let front = item.front { result.append(front) }
+            case .rearOnly:
+                if let rear = item.rear { result.append(rear) }
+            }
+        }
+        return result
     }
 
     var rtspURLs: [String] {
-        hostProperties
-            .map(\.value)
-            .filter { $0.lowercased().contains("rtsp://") }
+        var urls: [String] = []
+        for item in hostProperties {
+            let v = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.lowercased().hasPrefix("rtsp://") {
+                if !urls.contains(v) { urls.append(v) }
+            } else if v.hasPrefix("/liveRTSP/") || v.hasPrefix("/txRTSP/") {
+                let full = "rtsp://\(hostIP)\(v)"
+                if !urls.contains(full) { urls.append(full) }
+            }
+        }
+        return urls
     }
 
     var freeDiskSpaceText: String {
@@ -224,17 +251,42 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func verifyRearIfNeeded(for frontVideo: VideoFile) async {
+        guard isConnected, frontVideo.camera == .front else { return }
+        guard let idx = allPairedVideos.firstIndex(where: { $0.front?.path == frontVideo.path }),
+              allPairedVideos[idx].rearCheckState == .unchecked else { return }
+
+        allPairedVideos[idx].rearCheckState = .checking
+        if let rear = await client.verifyRearFile(for: frontVideo) {
+            allPairedVideos[idx].rear = rear
+            allPairedVideos[idx].rearCheckState = .available
+        } else {
+            allPairedVideos[idx].rearCheckState = .unavailable
+        }
+    }
+
     func selectAllFiltered() {
         selectedIds = Set(filteredVideos.map(\.id))
+        selectedFilePaths = Set(flattenedBrowserVideos.map(\.path))
     }
 
     func deselectAll() {
         selectedIds.removeAll()
+        selectedFilePaths.removeAll()
     }
 
     func enqueueSelected() async {
+        let files = flattenedBrowserVideos.filter { selectedFilePaths.contains($0.path) }
+        if !files.isEmpty {
+            downloadManager.enqueue(videos: files, skipExisting: true)
+            return
+        }
         let targetItems = filteredVideos.filter { selectedIds.contains($0.id) }
         await enqueueItems(targetItems)
+    }
+
+    func enqueueSingleVideo(_ video: VideoFile) {
+        downloadManager.enqueue(videos: [video], skipExisting: true)
     }
 
     func enqueueAllFiltered() async {

@@ -79,6 +79,9 @@ private struct DownloadManagerContent: View {
                         .pickerStyle(.segmented)
                     }
 
+                    Toggle("下載完成自動無損轉 MP4 存相簿", isOn: $manager.autoSaveToPhotos)
+                        .font(.subheadline)
+
                     if manager.failedCount > 0 {
                         Button("全部失敗重試") {
                             manager.retryAllFailed()

@@ -1,41 +1,46 @@
 import SwiftUI
+import AVKit
 
 struct VideoBrowserView: View {
     @EnvironmentObject var viewModel: AppViewModel
     @Binding var selectedTab: Int
+    @State private var previewVideo: VideoFile?
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 filterPanel
 
-                if viewModel.filteredVideos.isEmpty {
+                if viewModel.flattenedBrowserVideos.isEmpty {
                     ContentUnavailableViewCompat(
-                        title: viewModel.allPairedVideos.isEmpty ? "尚未載入影片清單" : "此時間範圍無符合影片",
+                        title: viewModel.allPairedVideos.isEmpty ? "尚未載入影片清單" : "此條件無符合影片",
                         subtitle: viewModel.allPairedVideos.isEmpty
-                            ? "請先連上 GlobalEagle YX-1 Wi-Fi 並點擊「主頁 → 連線並重新整理」"
-                            : "請調整開始／結束時間，或開啟「包含重疊影片」",
+                            ? "請先連上行車記錄器 Wi-Fi 並點擊「主頁 → 連線並重新整理」"
+                            : "請調整時間範圍或分類篩選",
                         systemImage: "film.stack"
                     )
                 } else {
                     List {
                         Section {
-                            ForEach(viewModel.filteredVideos) { item in
-                                VideoRowView(
-                                    item: item,
-                                    isSelected: viewModel.selectedIds.contains(item.id)
+                            ForEach(viewModel.flattenedBrowserVideos) { video in
+                                VideoStreamRowView(
+                                    video: video,
+                                    isSelected: viewModel.selectedFilePaths.contains(video.path),
+                                    onToggleSelect: { toggleSelection(video.path) },
+                                    onPreview: { previewVideo = video }
                                 )
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    toggleSelection(item.id)
+                                .task {
+                                    if video.camera == .front && viewModel.cameraMode != .frontOnly {
+                                        await viewModel.verifyRearIfNeeded(for: video)
+                                    }
                                 }
                             }
                         } header: {
                             HStack {
-                                Text("共 \(viewModel.filteredVideos.count) 組")
+                                Text("共 \(viewModel.flattenedBrowserVideos.count) 部（最新優先 · 前後交錯）")
                                 Spacer()
                                 if viewModel.isVerifyingRear {
-                                    Text("正在驗證後鏡頭...")
+                                    Text("檢查後鏡頭中...")
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                 }
@@ -50,19 +55,26 @@ struct VideoBrowserView: View {
             .navigationTitle("影片瀏覽")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button(viewModel.selectedIds.count == viewModel.filteredVideos.count && !viewModel.filteredVideos.isEmpty ? "取消全選" : "全選") {
-                        if viewModel.selectedIds.count == viewModel.filteredVideos.count {
+                    Button(viewModel.selectedFilePaths.count == viewModel.flattenedBrowserVideos.count && !viewModel.flattenedBrowserVideos.isEmpty ? "取消全選" : "全選") {
+                        if viewModel.selectedFilePaths.count == viewModel.flattenedBrowserVideos.count {
                             viewModel.deselectAll()
                         } else {
                             viewModel.selectAllFiltered()
                         }
                     }
-                    .disabled(viewModel.filteredVideos.isEmpty)
+                    .disabled(viewModel.flattenedBrowserVideos.isEmpty)
 
-                    Button("驗證後鏡頭") {
+                    Button("驗證全部後鏡頭") {
                         Task { await viewModel.verifyRearForFiltered() }
                     }
                     .disabled(viewModel.filteredVideos.isEmpty || viewModel.isVerifyingRear || !viewModel.isConnected)
+                }
+            }
+            .sheet(item: $previewVideo) { video in
+                RemotePreviewPlayerSheet(video: video) {
+                    viewModel.enqueueSingleVideo(video)
+                    previewVideo = nil
+                    selectedTab = 2
                 }
             }
         }
@@ -111,11 +123,11 @@ struct VideoBrowserView: View {
                     selectedTab = 2
                 }
             } label: {
-                Text("下載已選 (\(viewModel.selectedIds.count))")
+                Text("下載已選 (\(viewModel.selectedFilePaths.count))")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(viewModel.selectedIds.isEmpty || viewModel.isVerifyingRear)
+            .disabled(viewModel.selectedFilePaths.isEmpty)
 
             Button {
                 Task {
@@ -123,78 +135,178 @@ struct VideoBrowserView: View {
                     selectedTab = 2
                 }
             } label: {
-                Text("下載篩選全部 (\(viewModel.filteredVideos.count))")
+                Text("下載全部 (\(viewModel.flattenedBrowserVideos.count))")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
-            .disabled(viewModel.filteredVideos.isEmpty || viewModel.isVerifyingRear)
+            .disabled(viewModel.flattenedBrowserVideos.isEmpty || viewModel.isVerifyingRear)
         }
         .padding()
         .background(Color(.systemBackground))
     }
 
-    private func toggleSelection(_ id: String) {
-        if viewModel.selectedIds.contains(id) {
-            viewModel.selectedIds.remove(id)
+    private func toggleSelection(_ path: String) {
+        if viewModel.selectedFilePaths.contains(path) {
+            viewModel.selectedFilePaths.remove(path)
         } else {
-            viewModel.selectedIds.insert(id)
+            viewModel.selectedFilePaths.insert(path)
         }
     }
 }
 
-private struct VideoRowView: View {
-    let item: PairedVideoItem
+private struct VideoStreamRowView: View {
+    let video: VideoFile
     let isSelected: Bool
+    let onToggleSelect: () -> Void
+    let onPreview: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                .font(.title3)
+            Button(action: onToggleSelect) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+            }
+            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("\(item.dateString) \(item.timeString)")
-                        .font(.headline)
+                HStack(spacing: 6) {
+                    Text(video.camera.displayName)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(video.camera == .front ? Color.blue.opacity(0.15) : Color.green.opacity(0.15))
+                        .foregroundStyle(video.camera == .front ? .blue : .green)
+                        .clipShape(Capsule())
+
+                    if video.category == .event {
+                        Text("緊急")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red.opacity(0.15))
+                            .foregroundStyle(.red)
+                            .clipShape(Capsule())
+                    }
+
+                    Text("\(video.dateString) \(video.timeString)")
+                        .font(.subheadline.bold())
+
                     Spacer()
-                    if let seq = item.sequenceNumber {
+
+                    if let seq = video.sequenceNumber {
                         Text("#\(seq)")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                HStack(spacing: 8) {
-                    if let front = item.front {
-                        Label("前 \(front.formattedSize)", systemImage: "video")
-                            .font(.caption)
-                            .foregroundStyle(.blue)
-                    }
+                HStack {
+                    Text(video.fileName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(video.formattedSize)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
 
-                    switch item.rearCheckState {
-                    case .unchecked:
-                        Text("後：未驗證")
-                            .font(.caption)
+            Button {
+                onPreview()
+            } label: {
+                Label("預覽", systemImage: "play.circle.fill")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct RemotePreviewPlayerSheet: View {
+    let video: VideoFile
+    let onDownload: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer?
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let player {
+                    VideoPlayer(player: player)
+                        .frame(minHeight: 260)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else if let errorText {
+                    Text(errorText)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    ProgressView("正在載入線上預覽串流...")
+                        .frame(minHeight: 260)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(video.camera.displayName)
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(video.camera == .front ? Color.blue.opacity(0.15) : Color.green.opacity(0.15))
+                            .clipShape(Capsule())
+                        Text("\(video.dateString) \(video.timeString)")
+                            .font(.headline)
+                        Spacer()
+                        Text(video.formattedSize)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                    case .checking:
-                        Text("後：驗證中...")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    case .available:
-                        if let rear = item.rear {
-                            Label("後 \(rear.formattedSize)", systemImage: "video.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-                    case .unavailable:
-                        Text("後：無檔案")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    }
+                    Text(video.fileName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    player?.pause()
+                    onDownload()
+                } label: {
+                    Label("下載這段影片（\(video.formattedSize)）", systemImage: "arrow.down.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("線上預覽")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("關閉") {
+                        player?.pause()
+                        dismiss()
                     }
                 }
             }
+            .onAppear {
+                if let playlistURL = LocalHLSServer.shared.registerRemotePlaylistURL(for: video.downloadURL) {
+                    let avPlayer = AVPlayer(url: playlistURL)
+                    self.player = avPlayer
+                    avPlayer.play()
+                } else {
+                    self.errorText = "無法啟動本機串流預覽伺服器"
+                }
+            }
+            .onDisappear {
+                player?.pause()
+            }
         }
-        .padding(.vertical, 4)
     }
 }
 

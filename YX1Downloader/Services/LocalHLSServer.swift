@@ -8,6 +8,7 @@ final class LocalHLSServer {
     private var listener: NWListener?
     private(set) var port: UInt16 = 0
     private var registeredFiles: [String: URL] = [:]
+    private var registeredRemoteURLs: [String: URL] = [:]
     private let lock = NSLock()
 
     private init() {}
@@ -51,6 +52,22 @@ final class LocalHLSServer {
         return URL(string: "http://127.0.0.1:\(port)/\(key)/index.m3u8")
     }
 
+    /// 供線上預覽主機上的遠端 .TS 檔案（免先下載整支影片）
+    func registerRemotePlaylistURL(for remoteTSURL: URL) -> URL? {
+        startIfNeeded()
+        for _ in 0..<25 where port == 0 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard port > 0 else { return nil }
+
+        let key = "remote_" + UUID().uuidString
+        lock.lock()
+        registeredRemoteURLs[key] = remoteTSURL
+        lock.unlock()
+
+        return URL(string: "http://127.0.0.1:\(port)/\(key)/index.m3u8")
+    }
+
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: DispatchQueue.global(qos: .userInitiated))
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
@@ -83,7 +100,26 @@ final class LocalHLSServer {
 
         lock.lock()
         let fileURL = registeredFiles[key]
+        let remoteURL = registeredRemoteURLs[key]
         lock.unlock()
+
+        if let remoteURL, resource == "index.m3u8" {
+            let playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:180
+            #EXT-X-PLAYLIST-TYPE:VOD
+            #EXTINF:120.0,
+            \(remoteURL.absoluteString)
+            #EXT-X-ENDLIST
+            """
+            let body = Data(playlist.utf8)
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            var payload = Data(header.utf8)
+            payload.append(body)
+            connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
 
         guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
             sendNotFound(on: connection)

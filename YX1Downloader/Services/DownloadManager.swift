@@ -11,6 +11,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
     /// 預設關閉單檔分段（1 段），需要時再由使用者手動開啟
     @Published var segmentsPerFile: Int = 1
+    @Published var autoSaveToPhotos: Bool = false
     @Published private(set) var detectedRangeSupport: Bool?
     @Published private(set) var totalSpeedBytesPerSec: Double = 0
 
@@ -363,6 +364,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     tasks[idx].status = .completed
                     tasks[idx].speedBytesPerSec = 0
                 }
+                autoSaveToPhotosIfNeeded(tsURL: destURL)
                 scheduleNextIfNeeded()
             }
         } catch is CancellationError {
@@ -532,6 +534,15 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private func autoSaveToPhotosIfNeeded(tsURL: URL) {
+        guard autoSaveToPhotos else { return }
+        Task.detached(priority: .utility) {
+            if let mp4URL = try? await TSRemuxer.remuxToMP4(tsURL: tsURL) {
+                try? await TSRemuxer.saveMP4ToPhotos(mp4URL: mp4URL)
+            }
+        }
+    }
+
     // MARK: - Speed Sampling
 
     private func startSpeedTimerIfNeeded() {
@@ -680,6 +691,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 self.tasks[idx].localURL = destURL
                 self.tasks[idx].status = .completed
                 self.tasks[idx].speedBytesPerSec = 0
+                self.autoSaveToPhotosIfNeeded(tsURL: destURL)
             } catch {
                 try? FileManager.default.removeItem(at: tempCopy)
                 self.tasks[idx].status = .failed("儲存失敗：\(error.localizedDescription)")
