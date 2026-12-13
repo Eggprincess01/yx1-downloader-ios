@@ -49,8 +49,7 @@ enum TSRemuxer {
         }
 
         let packetSize = detectPacketSize(data: data)
-        let bytes = [UInt8](data)
-        let total = bytes.count
+        let total = data.count
 
         var pmtPID: UInt16?
         var videoPID: UInt16?
@@ -58,16 +57,20 @@ enum TSRemuxer {
         var parsedPMT = false
 
         var pesBuffer = Data()
+        pesBuffer.reserveCapacity(524_288)
         var currentPTS: Int64?
         var fallbackPTS: Int64 = 0
 
         var audioPESBuffer = Data()
+        audioPESBuffer.reserveCapacity(16_384)
         var currentAudioPTS: Int64?
 
         var sps: Data?
         var pps: Data?
         var accessUnits: [(pts: Int64, nalus: [Data])] = []
+        accessUnits.reserveCapacity(2000)
         var audioSamples: [(pts: Int64, sampleRate: Double, channels: UInt32, profile: UInt32, payload: Data)] = []
+        audioSamples.reserveCapacity(3000)
 
         func flushPES() {
             guard !pesBuffer.isEmpty else { return }
@@ -108,126 +111,125 @@ enum TSRemuxer {
             audioPESBuffer.removeAll(keepingCapacity: true)
         }
 
-        var offset = 0
-        // 對齊第一個 0x47 sync byte
-        while offset < min(total, packetSize * 2) && bytes[offset] != 0x47 {
-            offset += 1
-        }
-
-        while offset + packetSize <= total {
-            let pktStart = (packetSize == 192) ? offset + 4 : offset
-            guard bytes[pktStart] == 0x47 else {
+        data.withUnsafeBytes { rawBuf in
+            guard let bytes = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            var offset = 0
+            while offset < min(total, packetSize * 2) && bytes[offset] != 0x47 {
                 offset += 1
-                continue
             }
 
-            let pusi = (bytes[pktStart + 1] & 0x40) != 0
-            let pid = UInt16(bytes[pktStart + 1] & 0x1F) << 8 | UInt16(bytes[pktStart + 2])
-            let afc = (bytes[pktStart + 3] >> 4) & 0x03
-
-            var payloadIdx = pktStart + 4
-            if afc == 2 || afc == 3 {
-                if payloadIdx < pktStart + 188 {
-                    let adaptLen = Int(bytes[payloadIdx])
-                    payloadIdx += 1 + adaptLen
+            while offset + packetSize <= total {
+                let pktStart = (packetSize == 192) ? offset + 4 : offset
+                guard bytes[pktStart] == 0x47 else {
+                    offset += 1
+                    continue
                 }
+
+                let pusi = (bytes[pktStart + 1] & 0x40) != 0
+                let pid = UInt16(bytes[pktStart + 1] & 0x1F) << 8 | UInt16(bytes[pktStart + 2])
+                let afc = (bytes[pktStart + 3] >> 4) & 0x03
+
+                var payloadIdx = pktStart + 4
+                if afc == 2 || afc == 3 {
+                    if payloadIdx < pktStart + 188 {
+                        let adaptLen = Int(bytes[payloadIdx])
+                        payloadIdx += 1 + adaptLen
+                    }
+                }
+
+                if afc == 1 || afc == 3, payloadIdx < pktStart + 188 {
+                    let payloadEnd = pktStart + 188
+                    if pid == 0x0000 && pmtPID == nil {
+                        let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
+                        let sec = payloadIdx + ptrField
+                        if sec + 8 < payloadEnd {
+                            let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
+                            var pos = sec + 8
+                            let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
+                            while pos + 4 <= endPos {
+                                let progNum = UInt16(bytes[pos]) << 8 | UInt16(bytes[pos + 1])
+                                let candidatePID = (UInt16(bytes[pos + 2] & 0x1F) << 8) | UInt16(bytes[pos + 3])
+                                if progNum != 0 {
+                                    pmtPID = candidatePID
+                                    break
+                                }
+                                pos += 4
+                            }
+                        }
+                    } else if let pmt = pmtPID, pid == pmt && !parsedPMT {
+                        let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
+                        let sec = payloadIdx + ptrField
+                        if sec + 12 < payloadEnd {
+                            let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
+                            let progInfoLen = Int(bytes[sec + 10] & 0x0F) << 8 | Int(bytes[sec + 11])
+                            var pos = sec + 12 + progInfoLen
+                            let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
+                            while pos + 5 <= endPos {
+                                let streamType = bytes[pos]
+                                let elemPID = (UInt16(bytes[pos + 1] & 0x1F) << 8) | UInt16(bytes[pos + 2])
+                                let esInfoLen = Int(bytes[pos + 3] & 0x0F) << 8 | Int(bytes[pos + 4])
+                                if streamType == 0x1B && videoPID == nil {
+                                    videoPID = elemPID
+                                } else if streamType == 0x0F && audioPID == nil {
+                                    audioPID = elemPID
+                                }
+                                pos += 5 + esInfoLen
+                            }
+                            parsedPMT = true
+                        }
+                    }
+
+                    if pusi && payloadIdx + 4 <= payloadEnd &&
+                       bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
+                        let streamID = bytes[payloadIdx + 3]
+                        if videoPID == nil && (0xE0...0xEF).contains(streamID) {
+                            videoPID = pid
+                        } else if audioPID == nil && (0xC0...0xDF).contains(streamID) {
+                            audioPID = pid
+                        }
+                    }
+
+                    if let vPID = videoPID, pid == vPID {
+                        if pusi {
+                            flushPES()
+                            if payloadIdx + 9 <= payloadEnd &&
+                               bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
+                                let flags = bytes[payloadIdx + 7]
+                                let hdrLen = Int(bytes[payloadIdx + 8])
+                                if (flags & 0x80) != 0 && payloadIdx + 14 <= payloadEnd {
+                                    currentPTS = parsePTSPointer(bytes, at: payloadIdx + 9)
+                                }
+                                let esStart = payloadIdx + 9 + hdrLen
+                                if esStart < payloadEnd {
+                                    pesBuffer.append(bytes + esStart, count: payloadEnd - esStart)
+                                }
+                            }
+                        } else if !pesBuffer.isEmpty || currentPTS != nil {
+                            pesBuffer.append(bytes + payloadIdx, count: payloadEnd - payloadIdx)
+                        }
+                    } else if let aPID = audioPID, pid == aPID {
+                        if pusi {
+                            flushAudioPES()
+                            if payloadIdx + 9 <= payloadEnd &&
+                               bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
+                                let flags = bytes[payloadIdx + 7]
+                                let hdrLen = Int(bytes[payloadIdx + 8])
+                                if (flags & 0x80) != 0 && payloadIdx + 14 <= payloadEnd {
+                                    currentAudioPTS = parsePTSPointer(bytes, at: payloadIdx + 9)
+                                }
+                                let esStart = payloadIdx + 9 + hdrLen
+                                if esStart < payloadEnd {
+                                    audioPESBuffer.append(bytes + esStart, count: payloadEnd - esStart)
+                                }
+                            }
+                        } else if !audioPESBuffer.isEmpty || currentAudioPTS != nil {
+                            audioPESBuffer.append(bytes + payloadIdx, count: payloadEnd - payloadIdx)
+                        }
+                    }
+                }
+
+                offset += packetSize
             }
-
-            if afc == 1 || afc == 3, payloadIdx < pktStart + 188 {
-                let payloadEnd = pktStart + 188
-                if pid == 0x0000 && pmtPID == nil {
-                    // PAT：跳過 program_number == 0 (NIT)，尋找第一個實際節目的 PMT PID
-                    let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
-                    let sec = payloadIdx + ptrField
-                    if sec + 8 < payloadEnd {
-                        let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
-                        var pos = sec + 8
-                        let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
-                        while pos + 4 <= endPos {
-                            let progNum = UInt16(bytes[pos]) << 8 | UInt16(bytes[pos + 1])
-                            let candidatePID = (UInt16(bytes[pos + 2] & 0x1F) << 8) | UInt16(bytes[pos + 3])
-                            if progNum != 0 {
-                                pmtPID = candidatePID
-                                break
-                            }
-                            pos += 4
-                        }
-                    }
-                } else if let pmt = pmtPID, pid == pmt && !parsedPMT {
-                    // PMT：掃描全部串流以同時找出視訊與音訊 PID
-                    let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
-                    let sec = payloadIdx + ptrField
-                    if sec + 12 < payloadEnd {
-                        let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
-                        let progInfoLen = Int(bytes[sec + 10] & 0x0F) << 8 | Int(bytes[sec + 11])
-                        var pos = sec + 12 + progInfoLen
-                        let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
-                        while pos + 5 <= endPos {
-                            let streamType = bytes[pos]
-                            let elemPID = (UInt16(bytes[pos + 1] & 0x1F) << 8) | UInt16(bytes[pos + 2])
-                            let esInfoLen = Int(bytes[pos + 3] & 0x0F) << 8 | Int(bytes[pos + 4])
-                            if streamType == 0x1B && videoPID == nil {
-                                videoPID = elemPID
-                            } else if streamType == 0x0F && audioPID == nil {
-                                audioPID = elemPID
-                            }
-                            pos += 5 + esInfoLen
-                        }
-                        parsedPMT = true
-                    }
-                }
-
-                // 備援偵測：若 PAT/PMT 未帶出，直接由 PES Stream ID 鎖定視訊 (0xE0..0xEF) 與音訊 (0xC0..0xDF)
-                if pusi && payloadIdx + 4 <= payloadEnd &&
-                   bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
-                    let streamID = bytes[payloadIdx + 3]
-                    if videoPID == nil && (0xE0...0xEF).contains(streamID) {
-                        videoPID = pid
-                    } else if audioPID == nil && (0xC0...0xDF).contains(streamID) {
-                        audioPID = pid
-                    }
-                }
-
-                if let vPID = videoPID, pid == vPID {
-                    if pusi {
-                        flushPES()
-                        if payloadIdx + 9 <= payloadEnd &&
-                           bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
-                            let flags = bytes[payloadIdx + 7]
-                            let hdrLen = Int(bytes[payloadIdx + 8])
-                            if (flags & 0x80) != 0 && payloadIdx + 14 <= payloadEnd {
-                                currentPTS = parsePTS(bytes, at: payloadIdx + 9)
-                            }
-                            let esStart = payloadIdx + 9 + hdrLen
-                            if esStart < payloadEnd {
-                                pesBuffer.append(contentsOf: bytes[esStart..<payloadEnd])
-                            }
-                        }
-                    } else if !pesBuffer.isEmpty || currentPTS != nil {
-                        pesBuffer.append(contentsOf: bytes[payloadIdx..<payloadEnd])
-                    }
-                } else if let aPID = audioPID, pid == aPID {
-                    if pusi {
-                        flushAudioPES()
-                        if payloadIdx + 9 <= payloadEnd &&
-                           bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
-                            let flags = bytes[payloadIdx + 7]
-                            let hdrLen = Int(bytes[payloadIdx + 8])
-                            if (flags & 0x80) != 0 && payloadIdx + 14 <= payloadEnd {
-                                currentAudioPTS = parsePTS(bytes, at: payloadIdx + 9)
-                            }
-                            let esStart = payloadIdx + 9 + hdrLen
-                            if esStart < payloadEnd {
-                                audioPESBuffer.append(contentsOf: bytes[esStart..<payloadEnd])
-                            }
-                        }
-                    } else if !audioPESBuffer.isEmpty || currentAudioPTS != nil {
-                        audioPESBuffer.append(contentsOf: bytes[payloadIdx..<payloadEnd])
-                    }
-                }
-            }
-
-            offset += packetSize
         }
         flushPES()
         flushAudioPES()
@@ -316,85 +318,99 @@ enum TSRemuxer {
         let basePTS = min(accessUnits[0].pts, audioSamples.first?.pts ?? accessUnits[0].pts)
         writer.startSession(atSourceTime: .zero)
 
-        for (index, unit) in accessUnits.enumerated() {
-            while !input.isReadyForMoreMediaData {
-                Thread.sleep(forTimeInterval: 0.005)
+        var vIdx = 0
+        var aIdx = 0
+        let hasAudio = (audioInput != nil && audioFormatDesc != nil)
+
+        // 依 PTS 交錯寫入視訊與音訊，避免 AVAssetWriter 因單軌超前而卡住等待
+        while vIdx < accessUnits.count || (hasAudio && aIdx < audioSamples.count) {
+            let writeVideo: Bool
+            if !hasAudio || aIdx >= audioSamples.count {
+                writeVideo = true
+            } else if vIdx >= accessUnits.count {
+                writeVideo = false
+            } else {
+                writeVideo = accessUnits[vIdx].pts <= audioSamples[aIdx].pts
             }
 
-            var avccData = Data()
-            var isKeyFrame = false
-            for nalu in unit.nalus {
-                if let f = nalu.first, (f & 0x1F) == 5 { isKeyFrame = true }
-                var lenBE = UInt32(nalu.count).bigEndian
-                avccData.append(Data(bytes: &lenBE, count: 4))
-                avccData.append(nalu)
-            }
-
-            var blockBuffer: CMBlockBuffer?
-            let dataLen = avccData.count
-            let blockStatus = avccData.withUnsafeMutableBytes { rawPtr -> OSStatus in
-                guard let baseAddr = rawPtr.baseAddress else { return -1 }
-                var buf: CMBlockBuffer?
-                let st1 = CMBlockBufferCreateWithMemoryBlock(
-                    allocator: kCFAllocatorDefault,
-                    memoryBlock: nil,
-                    blockLength: dataLen,
-                    blockAllocator: kCFAllocatorDefault,
-                    customBlockSource: nil,
-                    offsetToData: 0,
-                    dataLength: dataLen,
-                    flags: 0,
-                    blockBufferOut: &buf
-                )
-                guard st1 == kCMBlockBufferNoErr, let created = buf else { return st1 }
-                let st2 = CMBlockBufferReplaceDataBytes(
-                    with: baseAddr,
-                    blockBuffer: created,
-                    offsetIntoDestination: 0,
-                    dataLength: dataLen
-                )
-                blockBuffer = created
-                return st2
-            }
-
-            guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else { continue }
-
-            let relPTS = max(0, unit.pts - basePTS)
-            let ptsTime = CMTime(value: relPTS, timescale: 90_000)
-            let nextRelPTS = (index + 1 < accessUnits.count) ? max(relPTS + 1, accessUnits[index + 1].pts - basePTS) : relPTS + 3000
-            let duration = CMTime(value: nextRelPTS - relPTS, timescale: 90_000)
-
-            var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
-            var sampleBuffer: CMSampleBuffer?
-            var sampleSize = dataLen
-            let sbStatus = CMSampleBufferCreateReady(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: blockBuffer,
-                formatDescription: formatDesc,
-                sampleCount: 1,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleSizeEntryCount: 1,
-                sampleSizeArray: &sampleSize,
-                sampleBufferOut: &sampleBuffer
-            )
-
-            if sbStatus == noErr, let sampleBuffer {
-                if !isKeyFrame, let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
-                    let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-                    CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+            if writeVideo {
+                let unit = accessUnits[vIdx]
+                while !input.isReadyForMoreMediaData {
+                    usleep(500)
                 }
-                input.append(sampleBuffer)
-            }
-        }
 
-        input.markAsFinished()
-
-        if let audioInput, let audioFormatDesc {
-            for sample in audioSamples {
-                while !audioInput.isReadyForMoreMediaData {
-                    Thread.sleep(forTimeInterval: 0.005)
+                var avccData = Data()
+                var isKeyFrame = false
+                for nalu in unit.nalus {
+                    if let f = nalu.first, (f & 0x1F) == 5 { isKeyFrame = true }
+                    var lenBE = UInt32(nalu.count).bigEndian
+                    avccData.append(Data(bytes: &lenBE, count: 4))
+                    avccData.append(nalu)
                 }
+
+                var blockBuffer: CMBlockBuffer?
+                let dataLen = avccData.count
+                let blockStatus = avccData.withUnsafeMutableBytes { rawPtr -> OSStatus in
+                    guard let baseAddr = rawPtr.baseAddress else { return -1 }
+                    var buf: CMBlockBuffer?
+                    let st1 = CMBlockBufferCreateWithMemoryBlock(
+                        allocator: kCFAllocatorDefault,
+                        memoryBlock: nil,
+                        blockLength: dataLen,
+                        blockAllocator: kCFAllocatorDefault,
+                        customBlockSource: nil,
+                        offsetToData: 0,
+                        dataLength: dataLen,
+                        flags: 0,
+                        blockBufferOut: &buf
+                    )
+                    guard st1 == kCMBlockBufferNoErr, let created = buf else { return st1 }
+                    let st2 = CMBlockBufferReplaceDataBytes(
+                        with: baseAddr,
+                        blockBuffer: created,
+                        offsetIntoDestination: 0,
+                        dataLength: dataLen
+                    )
+                    blockBuffer = created
+                    return st2
+                }
+
+                if blockStatus == kCMBlockBufferNoErr, let blockBuffer {
+                    let relPTS = max(0, unit.pts - basePTS)
+                    let ptsTime = CMTime(value: relPTS, timescale: 90_000)
+                    let nextRelPTS = (vIdx + 1 < accessUnits.count) ? max(relPTS + 1, accessUnits[vIdx + 1].pts - basePTS) : relPTS + 3000
+                    let duration = CMTime(value: nextRelPTS - relPTS, timescale: 90_000)
+
+                    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
+                    var sampleBuffer: CMSampleBuffer?
+                    var sampleSize = dataLen
+                    let sbStatus = CMSampleBufferCreateReady(
+                        allocator: kCFAllocatorDefault,
+                        dataBuffer: blockBuffer,
+                        formatDescription: formatDesc,
+                        sampleCount: 1,
+                        sampleTimingEntryCount: 1,
+                        sampleTimingArray: &timing,
+                        sampleSizeEntryCount: 1,
+                        sampleSizeArray: &sampleSize,
+                        sampleBufferOut: &sampleBuffer
+                    )
+
+                    if sbStatus == noErr, let sampleBuffer {
+                        if !isKeyFrame, let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+                            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+                        }
+                        input.append(sampleBuffer)
+                    }
+                }
+                vIdx += 1
+            } else if let aInput = audioInput, let aDesc = audioFormatDesc {
+                let sample = audioSamples[aIdx]
+                while !aInput.isReadyForMoreMediaData {
+                    usleep(500)
+                }
+
                 var rawPayload = sample.payload
                 let dataLen = rawPayload.count
                 var blockBuffer: CMBlockBuffer?
@@ -422,31 +438,35 @@ enum TSRemuxer {
                     blockBuffer = created
                     return s2
                 }
-                guard st == kCMBlockBufferNoErr, let blockBuffer else { continue }
 
-                let relPTS = max(0, sample.pts - basePTS)
-                let ptsTime = CMTime(value: relPTS, timescale: 90_000)
-                let duration = CMTime(value: 1024, timescale: CMTimeScale(sample.sampleRate))
-                var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
-                var sampleBuffer: CMSampleBuffer?
-                var sampleSize = dataLen
-                let sbStatus = CMSampleBufferCreateReady(
-                    allocator: kCFAllocatorDefault,
-                    dataBuffer: blockBuffer,
-                    formatDescription: audioFormatDesc,
-                    sampleCount: 1,
-                    sampleTimingEntryCount: 1,
-                    sampleTimingArray: &timing,
-                    sampleSizeEntryCount: 1,
-                    sampleSizeArray: &sampleSize,
-                    sampleBufferOut: &sampleBuffer
-                )
-                if sbStatus == noErr, let sampleBuffer {
-                    audioInput.append(sampleBuffer)
+                if st == kCMBlockBufferNoErr, let blockBuffer {
+                    let relPTS = max(0, sample.pts - basePTS)
+                    let ptsTime = CMTime(value: relPTS, timescale: 90_000)
+                    let duration = CMTime(value: 1024, timescale: CMTimeScale(sample.sampleRate))
+                    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
+                    var sampleBuffer: CMSampleBuffer?
+                    var sampleSize = dataLen
+                    let sbStatus = CMSampleBufferCreateReady(
+                        allocator: kCFAllocatorDefault,
+                        dataBuffer: blockBuffer,
+                        formatDescription: aDesc,
+                        sampleCount: 1,
+                        sampleTimingEntryCount: 1,
+                        sampleTimingArray: &timing,
+                        sampleSizeEntryCount: 1,
+                        sampleSizeArray: &sampleSize,
+                        sampleBufferOut: &sampleBuffer
+                    )
+                    if sbStatus == noErr, let sampleBuffer {
+                        aInput.append(sampleBuffer)
+                    }
                 }
+                aIdx += 1
             }
-            audioInput.markAsFinished()
         }
+
+        input.markAsFinished()
+        audioInput?.markAsFinished()
 
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
@@ -473,7 +493,7 @@ enum TSRemuxer {
         return 188
     }
 
-    private static func parsePTS(_ bytes: [UInt8], at i: Int) -> Int64 {
+    private static func parsePTSPointer(_ bytes: UnsafePointer<UInt8>, at i: Int) -> Int64 {
         let p1 = Int64((bytes[i] >> 1) & 0x07) << 30
         let p2 = Int64(bytes[i + 1]) << 22
         let p3 = Int64((bytes[i + 2] >> 1) & 0x7F) << 15
