@@ -36,6 +36,18 @@ struct ContentView: View {
                 }
                 .badge(viewModel.downloadManager.remainingCount)
                 .tag(2)
+
+            LocalMediaView()
+                .tabItem {
+                    Label("本機媒體", systemImage: "play.rectangle.on.rectangle")
+                }
+                .tag(3)
+
+            LiveAndHostView()
+                .tabItem {
+                    Label("即時與主機", systemImage: "video.badge.waveform")
+                }
+                .tag(4)
         }
     }
 }

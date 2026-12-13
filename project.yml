@@ -34,7 +34,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        NSLocalNetworkUsageDescription: "需要存取區域網路以連線至全球鷹 YX-1 行車記錄器 (192.72.1.1) 讀取與下載影片。"
+        NSLocalNetworkUsageDescription: "需要存取區域網路以連線至全球鷹 YX-1 行車記錄器讀取與下載影片。"
+        NSPhotoLibraryAddUsageDescription: "需要存取相簿權限以將無損轉封裝後的 MP4 行車記錄影片儲存至「照片」。"
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true

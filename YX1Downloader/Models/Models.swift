@@ -55,7 +55,7 @@ struct VideoFile: Identifiable, Hashable, Codable {
     var id: String { path }
 
     var downloadURL: URL {
-        URL(string: "http://192.72.1.1\(path)")!
+        URL(string: "\(AITClient.currentBaseURLString)\(path)")!
     }
 
     var formattedSize: String {
@@ -192,5 +192,34 @@ struct BenchmarkResult: Identifiable {
     var speedMBps: Double {
         guard elapsedSeconds > 0 else { return 0 }
         return (Double(totalBytes) / 1_048_576.0) / elapsedSeconds
+    }
+}
+
+struct HostPropertyItem: Identifiable, Hashable {
+    let key: String
+    let value: String
+    var id: String { key }
+}
+
+struct LocalMediaGroup: Identifiable, Hashable {
+    let id: String
+    let dateString: String
+    let baseKey: String
+    let frontURL: URL?
+    let rearURL: URL?
+    let mp4FrontURL: URL?
+    let mp4RearURL: URL?
+
+    var displayTime: String {
+        // 從 FILE261212-000001-000224F.TS 擷取 HH:MM:SS
+        let parts = baseKey.split(separator: "-")
+        if parts.count >= 2, parts[1].count == 6 {
+            let t = String(parts[1])
+            let h = t.prefix(2)
+            let m = t.dropFirst(2).prefix(2)
+            let s = t.dropFirst(4).prefix(2)
+            return "\(h):\(m):\(s)"
+        }
+        return baseKey
     }
 }

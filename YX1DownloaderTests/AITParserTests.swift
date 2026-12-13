@@ -77,4 +77,15 @@ final class AITParserTests: XCTestCase {
         XCTAssertEqual(overlap.count, 2)
         XCTAssertEqual(overlap.map(\.sequenceNumber), ["000223", "000224"])
     }
+
+    func testNetworkDiscoveryCandidatesAndEventCategory() {
+        let candidates = NetworkDiscovery.candidateHostIPs()
+        XCTAssertTrue(candidates.contains("192.72.1.1"))
+        XCTAssertTrue(candidates.contains("192.168.1.254"))
+
+        let eventSample = "/SD/Event/F/FILE261212-010000-000250F.TS OK 50000000 RW 2026-12-12 01:00:00"
+        let parsed = AITParser.parseDirectoryResponse(eventSample)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.category, .event)
+    }
 }

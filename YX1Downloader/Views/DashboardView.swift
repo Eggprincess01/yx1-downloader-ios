@@ -15,15 +15,28 @@ struct DashboardView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(viewModel.connectionStatusText)
                                 .font(.headline)
-                            Text("主機 IP：192.72.1.1（GlobalEagle YX-1）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text("主機 IP：")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("192.72.1.1", text: $viewModel.hostIP)
+                                    .font(.caption.monospaced())
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .textFieldStyle(.roundedBorder)
+                            }
                         }
                         Spacer()
-                        if viewModel.isCheckingConnection || viewModel.isLoadingList {
+                        if viewModel.isCheckingConnection || viewModel.isLoadingList || viewModel.isDiscoveringIP {
                             ProgressView()
                         }
                     }
+
+                    Button {
+                        Task { await viewModel.autoDetectIP() }
+                    } label: {
+                        Label("自動偵測目前 Wi-Fi 記錄器 IP", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .disabled(viewModel.isDiscoveringIP || viewModel.isCheckingConnection)
 
                     Button {
                         Task { await viewModel.connectAndLoadVideos() }

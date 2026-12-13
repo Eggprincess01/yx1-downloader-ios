@@ -1,8 +1,24 @@
 import Foundation
 import SwiftUI
 
+enum VideoCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case normal = "一般"
+    case event = "緊急"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class AppViewModel: ObservableObject {
+    @Published var hostIP: String = AITClient.currentHostIP {
+        didSet {
+            let trimmed = hostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                AITClient.currentHostIP = trimmed
+            }
+        }
+    }
+    @Published var isDiscoveringIP: Bool = false
     @Published var isConnected: Bool = false
     @Published var isCheckingConnection: Bool = false
     @Published var isLoadingList: Bool = false
@@ -15,38 +31,62 @@ final class AppViewModel: ObservableObject {
     @Published var allPairedVideos: [PairedVideoItem] = []
     @Published var selectedIds: Set<String> = []
 
-    // 篩選條件
+    // 篩選條件（預設不啟用時間篩選，載入後直接顯示全部影片）
+    @Published var isTimeFilterEnabled: Bool = false
     @Published var startDate: Date
     @Published var endDate: Date
     @Published var includeOverlapping: Bool = true
     @Published var cameraMode: CameraSelectionMode = .both
+    @Published var categoryFilter: VideoCategoryFilter = .all
 
     // P1 探測結果
     @Published var rangeProbeResult: RangeProbeResult?
     @Published var isProbingRange: Bool = false
+
+    // 主機資訊與 RTSP
+    @Published var hostProperties: [HostPropertyItem] = []
+    @Published var isLoadingProperties: Bool = false
+
+    // 本機已下載媒體
+    @Published var localMediaGroups: [LocalMediaGroup] = []
 
     let client = AITClient()
     let downloadManager = DownloadManager()
 
     init() {
         let cal = Calendar.current
-        let defaultStart = AITParser.dateTimeFormatter.date(from: "2026-12-12 00:00:00") ?? cal.startOfDay(for: Date())
-        let defaultEnd = AITParser.dateTimeFormatter.date(from: "2026-12-12 02:00:00") ?? Date()
-        self.startDate = defaultStart
-        self.endDate = defaultEnd
+        self.startDate = cal.startOfDay(for: Date())
+        self.endDate = Date()
+        reloadLocalMedia()
     }
 
     var filteredVideos: [PairedVideoItem] {
-        AITParser.filterVideos(
-            allPairedVideos,
-            startDate: startDate,
-            endDate: endDate,
-            includeOverlapping: includeOverlapping
-        )
+        var list = allPairedVideos
+
+        switch categoryFilter {
+        case .all:
+            break
+        case .normal:
+            list = list.filter { $0.primaryVideo.category == .normal }
+        case .event:
+            list = list.filter { $0.primaryVideo.category == .event }
+        }
+
+        if isTimeFilterEnabled {
+            list = AITParser.filterVideos(
+                list,
+                startDate: startDate,
+                endDate: endDate,
+                includeOverlapping: includeOverlapping
+            )
+        }
+        return list
     }
 
-    var availableDates: [String] {
-        Array(Set(allPairedVideos.map(\.dateString))).sorted()
+    var rtspURLs: [String] {
+        hostProperties
+            .map(\.value)
+            .filter { $0.lowercased().contains("rtsp://") }
     }
 
     var freeDiskSpaceText: String {
@@ -61,6 +101,7 @@ final class AppViewModel: ObservableObject {
     func applyPreset20261212() {
         if let s = AITParser.dateTimeFormatter.date(from: "2026-12-12 00:00:00"),
            let e = AITParser.dateTimeFormatter.date(from: "2026-12-12 02:00:00") {
+            isTimeFilterEnabled = true
             startDate = s
             endDate = e
             cameraMode = .both
@@ -68,15 +109,33 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func autoDetectIP() async {
+        isDiscoveringIP = true
+        connectionStatusText = "正在自動偵測主機 IP..."
+        if let detected = await client.discoverDashcamIP() {
+            hostIP = detected
+            AITClient.currentHostIP = detected
+            connectionStatusText = "已偵測到主機：\(detected)"
+        } else {
+            connectionStatusText = "未自動偵測到主機，請確認 Wi-Fi 連線"
+        }
+        isDiscoveringIP = false
+    }
+
     func connectAndLoadVideos() async {
         errorMessage = nil
         isCheckingConnection = true
-        connectionStatusText = "正在檢查 192.72.1.1..."
+        connectionStatusText = "正在自動偵測並連線..."
+
+        if let detected = await client.discoverDashcamIP() {
+            hostIP = detected
+            AITClient.currentHostIP = detected
+        }
 
         do {
-            _ = try await client.checkConnection()
+            _ = try await client.checkConnection(hostIP: hostIP)
             isConnected = true
-            connectionStatusText = "已連線至 YX-1"
+            connectionStatusText = "已連線至記錄器 (\(hostIP))"
         } catch {
             isConnected = false
             connectionStatusText = "未連線"
@@ -117,6 +176,17 @@ final class AppViewModel: ObservableObject {
         isLoadingList = false
     }
 
+    func loadHostProperties() async {
+        guard !isLoadingProperties else { return }
+        isLoadingProperties = true
+        do {
+            hostProperties = try await client.fetchHostProperties()
+        } catch {
+            errorMessage = "讀取主機參數失敗：\(error.localizedDescription)"
+        }
+        isLoadingProperties = false
+    }
+
     func verifyRearForFiltered() async {
         guard isConnected, !isVerifyingRear else { return }
         isVerifyingRear = true
@@ -130,7 +200,6 @@ final class AppViewModel: ObservableObject {
             allPairedVideos[idx].rearCheckState = .checking
         }
 
-        // 保守併發數 4，避免對主機造成過大壓力
         let indices = allPairedVideos.indices.filter { targetIds.contains(allPairedVideos[$0].id) }
         for chunkStart in stride(from: 0, to: indices.count, by: 4) {
             let chunk = Array(indices[chunkStart..<min(chunkStart + 4, indices.count)])
@@ -218,5 +287,55 @@ final class AppViewModel: ObservableObject {
         isProbingRange = true
         rangeProbeResult = await client.probeHTTPRange(for: sample)
         isProbingRange = false
+    }
+
+    func reloadLocalMedia() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let root = docs.appendingPathComponent("YX-1", isDirectory: true)
+        guard let dateDirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else {
+            localMediaGroups = []
+            return
+        }
+
+        var groupsMap: [String: (date: String, baseKey: String, front: URL?, rear: URL?, mp4F: URL?, mp4R: URL?)] = [:]
+
+        for dateDir in dateDirs {
+            let dateStr = dateDir.lastPathComponent
+            for lensFolder in ["Front", "Rear"] {
+                let dirURL = dateDir.appendingPathComponent(lensFolder, isDirectory: true)
+                guard let files = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else {
+                    continue
+                }
+                for fileURL in files {
+                    let ext = fileURL.pathExtension.lowercased()
+                    guard ext == "ts" || ext == "mp4" else { continue }
+                    let stem = fileURL.deletingPathExtension().lastPathComponent
+                    // 去掉尾碼 F 或 R 作為前後配對鍵
+                    let baseKey = (stem.hasSuffix("F") || stem.hasSuffix("R")) ? String(stem.dropLast()) : stem
+                    let groupKey = "\(dateStr)/\(baseKey)"
+                    var entry = groupsMap[groupKey] ?? (dateStr, baseKey, nil, nil, nil, nil)
+                    if lensFolder == "Front" {
+                        if ext == "ts" { entry.front = fileURL } else { entry.mp4F = fileURL }
+                    } else {
+                        if ext == "ts" { entry.rear = fileURL } else { entry.mp4R = fileURL }
+                    }
+                    groupsMap[groupKey] = entry
+                }
+            }
+        }
+
+        localMediaGroups = groupsMap.map { key, val in
+            LocalMediaGroup(
+                id: key,
+                dateString: val.date,
+                baseKey: val.baseKey,
+                frontURL: val.front,
+                rearURL: val.rear,
+                mp4FrontURL: val.mp4F,
+                mp4RearURL: val.mp4R
+            )
+        }
+        .sorted { $0.id > $1.id }
     }
 }

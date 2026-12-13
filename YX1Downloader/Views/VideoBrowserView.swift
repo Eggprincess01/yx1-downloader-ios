@@ -70,14 +70,9 @@ struct VideoBrowserView: View {
 
     private var filterPanel: some View {
         VStack(spacing: 8) {
-            DatePicker("開始時間", selection: $viewModel.startDate, displayedComponents: [.date, .hourAndMinute])
-                .font(.subheadline)
-            DatePicker("結束時間", selection: $viewModel.endDate, displayedComponents: [.date, .hourAndMinute])
-                .font(.subheadline)
-
             HStack {
-                Toggle("包含重疊區間", isOn: $viewModel.includeOverlapping)
-                    .font(.caption)
+                Toggle("啟用時間篩選", isOn: $viewModel.isTimeFilterEnabled)
+                    .font(.subheadline)
                 Spacer()
                 Picker("鏡頭", selection: $viewModel.cameraMode) {
                     ForEach(CameraSelectionMode.allCases) { mode in
@@ -85,6 +80,22 @@ struct VideoBrowserView: View {
                     }
                 }
                 .pickerStyle(.menu)
+            }
+
+            Picker("分類", selection: $viewModel.categoryFilter) {
+                ForEach(VideoCategoryFilter.allCases) { cat in
+                    Text(cat.rawValue).tag(cat)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if viewModel.isTimeFilterEnabled {
+                DatePicker("開始時間", selection: $viewModel.startDate, displayedComponents: [.date, .hourAndMinute])
+                    .font(.subheadline)
+                DatePicker("結束時間", selection: $viewModel.endDate, displayedComponents: [.date, .hourAndMinute])
+                    .font(.subheadline)
+                Toggle("包含重疊區間", isOn: $viewModel.includeOverlapping)
+                    .font(.caption)
             }
         }
         .padding(.horizontal)

@@ -1,0 +1,348 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import Photos
+
+enum TSRemuxError: LocalizedError {
+    case invalidInput
+    case noH264VideoFound
+    case writerFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidInput: return "無法讀取來源 TS 檔案"
+        case .noH264VideoFound: return "未偵測到 H.264 視訊軌"
+        case .writerFailed(let msg): return "MP4 封裝失敗：\(msg)"
+        }
+    }
+}
+
+/// 無損將 MPEG-TS (H.264) 轉封裝為 MP4（不重新編碼、不降畫質，完成前不刪除原檔）
+enum TSRemuxer {
+    static func mp4URL(for tsURL: URL) -> URL {
+        tsURL.deletingPathExtension().appendingPathExtension("mp4")
+    }
+
+    static func remuxToMP4(tsURL: URL) async throws -> URL {
+        let outURL = mp4URL(for: tsURL)
+        return try await Task.detached(priority: .utility) {
+            try performRemux(tsURL: tsURL, outURL: outURL)
+            return outURL
+        }.value
+    }
+
+    static func saveMP4ToPhotos(mp4URL: URL) async throws {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            throw TSRemuxError.writerFailed("未取得「照片」儲存權限")
+        }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: mp4URL)
+        }
+    }
+
+    // MARK: - Pure Swift MPEG-TS H.264 Demux + AVAssetWriter Passthrough
+
+    private static func performRemux(tsURL: URL, outURL: URL) throws {
+        guard let data = try? Data(contentsOf: tsURL, options: [.mappedIfSafe]), data.count > 188 else {
+            throw TSRemuxError.invalidInput
+        }
+
+        let packetSize = detectPacketSize(data: data)
+        let bytes = [UInt8](data)
+        let total = bytes.count
+
+        var pmtPID: UInt16?
+        var videoPID: UInt16?
+        var pesBuffer = Data()
+        var currentPTS: Int64?
+
+        var sps: Data?
+        var pps: Data?
+        var accessUnits: [(pts: Int64, nalus: [Data])] = []
+
+        func flushPES() {
+            guard !pesBuffer.isEmpty else { return }
+            let nalus = splitAnnexBNALUs(pesBuffer)
+            var frameNALUs: [Data] = []
+            for nalu in nalus {
+                guard let first = nalu.first else { continue }
+                let naluType = first & 0x1F
+                if naluType == 7 {
+                    sps = nalu
+                } else if naluType == 8 {
+                    pps = nalu
+                } else if naluType == 1 || naluType == 5 {
+                    frameNALUs.append(nalu)
+                }
+            }
+            if !frameNALUs.isEmpty, let pts = currentPTS {
+                accessUnits.append((pts, frameNALUs))
+            }
+            pesBuffer.removeAll(keepingCapacity: true)
+        }
+
+        var offset = 0
+        // 對齊第一個 0x47 sync byte
+        while offset < min(total, packetSize * 2) && bytes[offset] != 0x47 {
+            offset += 1
+        }
+
+        while offset + packetSize <= total {
+            let pktStart = (packetSize == 192) ? offset + 4 : offset
+            guard bytes[pktStart] == 0x47 else {
+                offset += 1
+                continue
+            }
+
+            let pusi = (bytes[pktStart + 1] & 0x40) != 0
+            let pid = UInt16(bytes[pktStart + 1] & 0x1F) << 8 | UInt16(bytes[pktStart + 2])
+            let afc = (bytes[pktStart + 3] >> 4) & 0x03
+
+            var payloadIdx = pktStart + 4
+            if afc == 2 || afc == 3 {
+                if payloadIdx < pktStart + 188 {
+                    let adaptLen = Int(bytes[payloadIdx])
+                    payloadIdx += 1 + adaptLen
+                }
+            }
+
+            if afc == 1 || afc == 3, payloadIdx < pktStart + 188 {
+                let payloadEnd = pktStart + 188
+                if pid == 0x0000 && pmtPID == nil {
+                    // PAT
+                    let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
+                    let sec = payloadIdx + ptrField
+                    if sec + 12 < payloadEnd {
+                        pmtPID = (UInt16(bytes[sec + 10] & 0x1F) << 8) | UInt16(bytes[sec + 11])
+                    }
+                } else if let pmt = pmtPID, pid == pmt && videoPID == nil {
+                    // PMT
+                    let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
+                    let sec = payloadIdx + ptrField
+                    if sec + 12 < payloadEnd {
+                        let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
+                        let progInfoLen = Int(bytes[sec + 10] & 0x0F) << 8 | Int(bytes[sec + 11])
+                        var pos = sec + 12 + progInfoLen
+                        let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
+                        while pos + 5 <= endPos {
+                            let streamType = bytes[pos]
+                            let elemPID = (UInt16(bytes[pos + 1] & 0x1F) << 8) | UInt16(bytes[pos + 2])
+                            let esInfoLen = Int(bytes[pos + 3] & 0x0F) << 8 | Int(bytes[pos + 4])
+                            if streamType == 0x1B {
+                                videoPID = elemPID
+                                break
+                            }
+                            pos += 5 + esInfoLen
+                        }
+                    }
+                } else if let vPID = videoPID, pid == vPID {
+                    if pusi {
+                        flushPES()
+                        if payloadIdx + 9 <= payloadEnd &&
+                           bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 {
+                            let flags = bytes[payloadIdx + 7]
+                            let hdrLen = Int(bytes[payloadIdx + 8])
+                            if (flags & 0x80) != 0 && payloadIdx + 14 <= payloadEnd {
+                                currentPTS = parsePTS(bytes, at: payloadIdx + 9)
+                            }
+                            let esStart = payloadIdx + 9 + hdrLen
+                            if esStart < payloadEnd {
+                                pesBuffer.append(contentsOf: bytes[esStart..<payloadEnd])
+                            }
+                        }
+                    } else if currentPTS != nil {
+                        pesBuffer.append(contentsOf: bytes[payloadIdx..<payloadEnd])
+                    }
+                }
+            }
+
+            offset += packetSize
+        }
+        flushPES()
+
+        guard let spsData = sps, let ppsData = pps, !accessUnits.isEmpty else {
+            throw TSRemuxError.noH264VideoFound
+        }
+
+        // 建立 CMVideoFormatDescription
+        var formatDesc: CMVideoFormatDescription?
+        let status = spsData.withUnsafeBytes { spsBuf in
+            ppsData.withUnsafeBytes { ppsBuf in
+                let ptrs: [UnsafePointer<UInt8>] = [
+                    spsBuf.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                    ppsBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                ]
+                let sizes: [Int] = [spsData.count, ppsData.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: ptrs,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &formatDesc
+                )
+            }
+        }
+
+        guard status == noErr, let formatDesc else {
+            throw TSRemuxError.writerFailed("無法建立 H.264 格式描述")
+        }
+
+        let tempOut = outURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".mp4")
+        if FileManager.default.fileExists(atPath: tempOut.path) {
+            try? FileManager.default.removeItem(at: tempOut)
+        }
+
+        let writer = try AVAssetWriter(outputURL: tempOut, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatDesc)
+        input.expectsMediaDataInRealTime = false
+        guard writer.canAdd(input) else {
+            throw TSRemuxError.writerFailed("無法加入視訊軌道")
+        }
+        writer.add(input)
+
+        guard writer.startWriting() else {
+            throw TSRemuxError.writerFailed(writer.error?.localizedDescription ?? "startWriting 失敗")
+        }
+
+        let basePTS = accessUnits[0].pts
+        writer.startSession(atSourceTime: .zero)
+
+        for (index, unit) in accessUnits.enumerated() {
+            while !input.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+
+            var avccData = Data()
+            var isKeyFrame = false
+            for nalu in unit.nalus {
+                if let f = nalu.first, (f & 0x1F) == 5 { isKeyFrame = true }
+                var lenBE = UInt32(nalu.count).bigEndian
+                avccData.append(Data(bytes: &lenBE, count: 4))
+                avccData.append(nalu)
+            }
+
+            var blockBuffer: CMBlockBuffer?
+            let dataLen = avccData.count
+            let blockStatus = avccData.withUnsafeMutableBytes { rawPtr -> OSStatus in
+                guard let baseAddr = rawPtr.baseAddress else { return -1 }
+                var buf: CMBlockBuffer?
+                let st1 = CMBlockBufferCreateWithMemoryBlock(
+                    allocator: kCFAllocatorDefault,
+                    memoryBlock: nil,
+                    blockLength: dataLen,
+                    blockAllocator: kCFAllocatorDefault,
+                    customBlockSource: nil,
+                    offsetToData: 0,
+                    dataLength: dataLen,
+                    flags: 0,
+                    blockBufferOut: &buf
+                )
+                guard st1 == kCMBlockBufferNoErr, let created = buf else { return st1 }
+                let st2 = CMBlockBufferReplaceDataBytes(
+                    with: baseAddr,
+                    blockBuffer: created,
+                    offsetIntoDestination: 0,
+                    dataLength: dataLen
+                )
+                blockBuffer = created
+                return st2
+            }
+
+            guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else { continue }
+
+            let relPTS = max(0, unit.pts - basePTS)
+            let ptsTime = CMTime(value: relPTS, timescale: 90_000)
+            let nextRelPTS = (index + 1 < accessUnits.count) ? max(relPTS + 1, accessUnits[index + 1].pts - basePTS) : relPTS + 3000
+            let duration = CMTime(value: nextRelPTS - relPTS, timescale: 90_000)
+
+            var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
+            var sampleBuffer: CMSampleBuffer?
+            var sampleSize = dataLen
+            let sbStatus = CMSampleBufferCreateReady(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: blockBuffer,
+                formatDescription: formatDesc,
+                sampleCount: 1,
+                sampleTimingEntryCount: 1,
+                sampleTimingArray: &timing,
+                sampleSizeEntryCount: 1,
+                sampleSizeArray: &sampleSize,
+                sampleBufferOut: &sampleBuffer
+            )
+
+            if sbStatus == noErr, let sampleBuffer {
+                if !isKeyFrame, let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+                    let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                    CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+                }
+                input.append(sampleBuffer)
+            }
+        }
+
+        input.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+
+        if writer.status != .completed {
+            try? FileManager.default.removeItem(at: tempOut)
+            throw TSRemuxError.writerFailed(writer.error?.localizedDescription ?? "finishWriting 失敗")
+        }
+
+        if FileManager.default.fileExists(atPath: outURL.path) {
+            try FileManager.default.removeItem(at: outURL)
+        }
+        try FileManager.default.moveItem(at: tempOut, to: outURL)
+    }
+
+    private static func detectPacketSize(data: Data) -> Int {
+        if data.count > 384 && data[0] == 0x47 && data[188] == 0x47 {
+            return 188
+        }
+        if data.count > 388 && data[4] == 0x47 && data[196] == 0x47 {
+            return 192
+        }
+        return 188
+    }
+
+    private static func parsePTS(_ bytes: [UInt8], at i: Int) -> Int64 {
+        let p1 = Int64((bytes[i] >> 1) & 0x07) << 30
+        let p2 = Int64(bytes[i + 1]) << 22
+        let p3 = Int64((bytes[i + 2] >> 1) & 0x7F) << 15
+        let p4 = Int64(bytes[i + 3]) << 7
+        let p5 = Int64((bytes[i + 4] >> 1) & 0x7F)
+        return p1 | p2 | p3 | p4 | p5
+    }
+
+    private static func splitAnnexBNALUs(_ data: Data) -> [Data] {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        var nalus: [Data] = []
+        var i = 0
+        var start: Int?
+
+        while i < count - 3 {
+            if bytes[i] == 0x00 && bytes[i + 1] == 0x00 && bytes[i + 2] == 0x01 {
+                if let s = start, i > s {
+                    nalus.append(Data(bytes[s..<i]))
+                }
+                i += 3
+                start = i
+            } else if i < count - 4 && bytes[i] == 0x00 && bytes[i + 1] == 0x00 && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
+                if let s = start, i > s {
+                    nalus.append(Data(bytes[s..<i]))
+                }
+                i += 4
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        if let s = start, s < count {
+            nalus.append(Data(bytes[s..<count]))
+        }
+        return nalus
+    }
+}
