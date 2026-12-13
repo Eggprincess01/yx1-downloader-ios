@@ -92,18 +92,28 @@ private struct DashcamWebPreview: UIViewRepresentable {
     let url: URL
     let reloadToken: UUID
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.scrollView.bounces = false
+        context.coordinator.lastToken = reloadToken
         webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        if uiView.url != url {
+        if context.coordinator.lastToken != reloadToken || uiView.url == nil {
+            context.coordinator.lastToken = reloadToken
             uiView.load(URLRequest(url: url))
         }
+    }
+
+    final class Coordinator {
+        var lastToken: UUID?
     }
 }

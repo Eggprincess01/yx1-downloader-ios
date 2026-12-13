@@ -9,6 +9,7 @@ final class LocalHLSServer {
     private(set) var port: UInt16 = 0
     private var registeredFiles: [String: URL] = [:]
     private var registeredRemoteURLs: [String: URL] = [:]
+    private var urlToKey: [URL: String] = [:]
     private let lock = NSLock()
 
     private init() {}
@@ -44,9 +45,15 @@ final class LocalHLSServer {
         }
         guard port > 0 else { return nil }
 
-        let key = UUID().uuidString
         lock.lock()
-        registeredFiles[key] = fileURL
+        let key: String
+        if let existing = urlToKey[fileURL] {
+            key = existing
+        } else {
+            key = UUID().uuidString
+            registeredFiles[key] = fileURL
+            urlToKey[fileURL] = key
+        }
         lock.unlock()
 
         return URL(string: "http://127.0.0.1:\(port)/\(key)/index.m3u8")
@@ -60,9 +67,15 @@ final class LocalHLSServer {
         }
         guard port > 0 else { return nil }
 
-        let key = "remote_" + UUID().uuidString
         lock.lock()
-        registeredRemoteURLs[key] = remoteTSURL
+        let key: String
+        if let existing = urlToKey[remoteTSURL] {
+            key = existing
+        } else {
+            key = "remote_" + UUID().uuidString
+            registeredRemoteURLs[key] = remoteTSURL
+            urlToKey[remoteTSURL] = key
+        }
         lock.unlock()
 
         return URL(string: "http://127.0.0.1:\(port)/\(key)/index.m3u8")

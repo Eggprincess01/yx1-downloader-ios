@@ -87,5 +87,8 @@ final class AITParserTests: XCTestCase {
         let parsed = AITParser.parseDirectoryResponse(eventSample)
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed.first?.category, .event)
+
+        let tsURL = URL(fileURLWithPath: "/tmp/FILE261212-000001-000224F.TS")
+        XCTAssertEqual(TSRemuxer.mp4URL(for: tsURL).lastPathComponent, "FILE261212-000001-000224F.mp4")
     }
 }

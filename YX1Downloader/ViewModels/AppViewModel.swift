@@ -251,10 +251,15 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private var activeRearCheckCount = 0
+
     func verifyRearIfNeeded(for frontVideo: VideoFile) async {
-        guard isConnected, frontVideo.camera == .front else { return }
+        guard isConnected, frontVideo.camera == .front, activeRearCheckCount < 4 else { return }
         guard let idx = allPairedVideos.firstIndex(where: { $0.front?.path == frontVideo.path }),
               allPairedVideos[idx].rearCheckState == .unchecked else { return }
+
+        activeRearCheckCount += 1
+        defer { activeRearCheckCount = max(0, activeRearCheckCount - 1) }
 
         allPairedVideos[idx].rearCheckState = .checking
         if let rear = await client.verifyRearFile(for: frontVideo) {

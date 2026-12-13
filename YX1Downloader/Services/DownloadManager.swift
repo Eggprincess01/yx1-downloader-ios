@@ -12,6 +12,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 預設關閉單檔分段（1 段），需要時再由使用者手動開啟
     @Published var segmentsPerFile: Int = 1
     @Published var autoSaveToPhotos: Bool = false
+    @Published private(set) var autoSaveStatusMessage: String?
     @Published private(set) var detectedRangeSupport: Bool?
     @Published private(set) var totalSpeedBytesPerSec: Double = 0
 
@@ -130,9 +131,13 @@ final class DownloadManager: NSObject, ObservableObject {
     func enqueue(videos: [VideoFile], skipExisting: Bool = true) {
         for video in videos {
             if let existingIndex = tasks.firstIndex(where: { $0.id == video.path }) {
-                if case .failed = tasks[existingIndex].status {
+                switch tasks[existingIndex].status {
+                case .failed, .cancelled:
                     tasks[existingIndex].status = .queued
                     tasks[existingIndex].downloadedBytes = 0
+                    tasks[existingIndex].resumeData = nil
+                default:
+                    break
                 }
                 continue
             }
@@ -536,9 +541,19 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func autoSaveToPhotosIfNeeded(tsURL: URL) {
         guard autoSaveToPhotos else { return }
-        Task.detached(priority: .utility) {
-            if let mp4URL = try? await TSRemuxer.remuxToMP4(tsURL: tsURL) {
-                try? await TSRemuxer.saveMP4ToPhotos(mp4URL: mp4URL)
+        let fileName = tsURL.lastPathComponent
+        autoSaveStatusMessage = "正在背景轉存相簿：\(fileName)..."
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let mp4URL = try await TSRemuxer.remuxToMP4(tsURL: tsURL)
+                try await TSRemuxer.saveMP4ToPhotos(mp4URL: mp4URL)
+                await MainActor.run {
+                    self?.autoSaveStatusMessage = "已自動轉存相簿：\(fileName)"
+                }
+            } catch {
+                await MainActor.run {
+                    self?.autoSaveStatusMessage = "自動轉存失敗 (\(fileName))：\(error.localizedDescription)"
+                }
             }
         }
     }

@@ -2,15 +2,9 @@ import SwiftUI
 
 struct DownloadManagerView: View {
     @EnvironmentObject var viewModel: AppViewModel
-    @ObservedObject private var manager: DownloadManager
 
     private let concurrencyOptions = [1, 2, 4, 6, 8, 10, 12]
     private let segmentOptions = [1, 2, 4]
-
-    init() {
-        // Placeholder; replaced by environmentObject in body via viewModel.downloadManager
-        _manager = ObservedObject(wrappedValue: DownloadManager())
-    }
 
     var body: some View {
         DownloadManagerContent(
@@ -81,6 +75,12 @@ private struct DownloadManagerContent: View {
 
                     Toggle("下載完成自動無損轉 MP4 存相簿", isOn: $manager.autoSaveToPhotos)
                         .font(.subheadline)
+
+                    if let autoMsg = manager.autoSaveStatusMessage {
+                        Text(autoMsg)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if manager.failedCount > 0 {
                         Button("全部失敗重試") {

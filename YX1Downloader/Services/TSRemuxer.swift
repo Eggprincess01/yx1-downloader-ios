@@ -327,7 +327,11 @@ enum TSRemuxer {
 
         var vIdx = 0
         var aIdx = 0
+        var lastVideoRelPTS: Int64 = -1
+        var lastAudioRelPTS: Int64 = -1
         let hasAudio = (audioInput != nil && audioFormatDesc != nil)
+        var avccData = Data()
+        avccData.reserveCapacity(262_144)
 
         // 依 PTS 交錯寫入視訊與音訊，避免 AVAssetWriter 因單軌超前而卡住等待
         while vIdx < accessUnits.count || (hasAudio && aIdx < audioSamples.count) {
@@ -350,69 +354,72 @@ enum TSRemuxer {
                     usleep(500)
                 }
 
-                var avccData = Data()
-                var isKeyFrame = false
-                for nalu in unit.nalus {
-                    if let f = nalu.first, (f & 0x1F) == 5 { isKeyFrame = true }
-                    var lenBE = UInt32(nalu.count).bigEndian
-                    avccData.append(Data(bytes: &lenBE, count: 4))
-                    avccData.append(nalu)
-                }
+                try autoreleasepool {
+                    avccData.removeAll(keepingCapacity: true)
+                    var isKeyFrame = false
+                    for nalu in unit.nalus {
+                        if let f = nalu.first, (f & 0x1F) == 5 { isKeyFrame = true }
+                        var lenBE = UInt32(nalu.count).bigEndian
+                        withUnsafeBytes(of: &lenBE) { avccData.append(contentsOf: $0) }
+                        avccData.append(nalu)
+                    }
 
-                var blockBuffer: CMBlockBuffer?
-                let dataLen = avccData.count
-                let blockStatus = avccData.withUnsafeMutableBytes { rawPtr -> OSStatus in
-                    guard let baseAddr = rawPtr.baseAddress else { return -1 }
-                    var buf: CMBlockBuffer?
-                    let st1 = CMBlockBufferCreateWithMemoryBlock(
-                        allocator: kCFAllocatorDefault,
-                        memoryBlock: nil,
-                        blockLength: dataLen,
-                        blockAllocator: kCFAllocatorDefault,
-                        customBlockSource: nil,
-                        offsetToData: 0,
-                        dataLength: dataLen,
-                        flags: 0,
-                        blockBufferOut: &buf
-                    )
-                    guard st1 == kCMBlockBufferNoErr, let created = buf else { return st1 }
-                    let st2 = CMBlockBufferReplaceDataBytes(
-                        with: baseAddr,
-                        blockBuffer: created,
-                        offsetIntoDestination: 0,
-                        dataLength: dataLen
-                    )
-                    blockBuffer = created
-                    return st2
-                }
+                    var blockBuffer: CMBlockBuffer?
+                    let dataLen = avccData.count
+                    let blockStatus = avccData.withUnsafeMutableBytes { rawPtr -> OSStatus in
+                        guard let baseAddr = rawPtr.baseAddress else { return -1 }
+                        var buf: CMBlockBuffer?
+                        let st1 = CMBlockBufferCreateWithMemoryBlock(
+                            allocator: kCFAllocatorDefault,
+                            memoryBlock: nil,
+                            blockLength: dataLen,
+                            blockAllocator: kCFAllocatorDefault,
+                            customBlockSource: nil,
+                            offsetToData: 0,
+                            dataLength: dataLen,
+                            flags: 0,
+                            blockBufferOut: &buf
+                        )
+                        guard st1 == kCMBlockBufferNoErr, let created = buf else { return st1 }
+                        let st2 = CMBlockBufferReplaceDataBytes(
+                            with: baseAddr,
+                            blockBuffer: created,
+                            offsetIntoDestination: 0,
+                            dataLength: dataLen
+                        )
+                        blockBuffer = created
+                        return st2
+                    }
 
-                if blockStatus == kCMBlockBufferNoErr, let blockBuffer {
-                    let relPTS = max(0, unit.pts - basePTS)
-                    let ptsTime = CMTime(value: relPTS, timescale: 90_000)
-                    let nextRelPTS = (vIdx + 1 < accessUnits.count) ? max(relPTS + 1, accessUnits[vIdx + 1].pts - basePTS) : relPTS + 3000
-                    let duration = CMTime(value: nextRelPTS - relPTS, timescale: 90_000)
+                    if blockStatus == kCMBlockBufferNoErr, let blockBuffer {
+                        let relPTS = max(lastVideoRelPTS + 1, unit.pts - basePTS)
+                        lastVideoRelPTS = relPTS
+                        let ptsTime = CMTime(value: relPTS, timescale: 90_000)
+                        let nextRelPTS = (vIdx + 1 < accessUnits.count) ? max(relPTS + 1, accessUnits[vIdx + 1].pts - basePTS) : relPTS + 3000
+                        let duration = CMTime(value: nextRelPTS - relPTS, timescale: 90_000)
 
-                    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
-                    var sampleBuffer: CMSampleBuffer?
-                    var sampleSize = dataLen
-                    let sbStatus = CMSampleBufferCreateReady(
-                        allocator: kCFAllocatorDefault,
-                        dataBuffer: blockBuffer,
-                        formatDescription: formatDesc,
-                        sampleCount: 1,
-                        sampleTimingEntryCount: 1,
-                        sampleTimingArray: &timing,
-                        sampleSizeEntryCount: 1,
-                        sampleSizeArray: &sampleSize,
-                        sampleBufferOut: &sampleBuffer
-                    )
+                        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
+                        var sampleBuffer: CMSampleBuffer?
+                        var sampleSize = dataLen
+                        let sbStatus = CMSampleBufferCreateReady(
+                            allocator: kCFAllocatorDefault,
+                            dataBuffer: blockBuffer,
+                            formatDescription: formatDesc,
+                            sampleCount: 1,
+                            sampleTimingEntryCount: 1,
+                            sampleTimingArray: &timing,
+                            sampleSizeEntryCount: 1,
+                            sampleSizeArray: &sampleSize,
+                            sampleBufferOut: &sampleBuffer
+                        )
 
-                    if sbStatus == noErr, let sampleBuffer {
-                        if !isKeyFrame, let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
-                            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-                            CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+                        if sbStatus == noErr, let sampleBuffer {
+                            if !isKeyFrame, let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+                                let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                                CFDictionarySetValue(dict, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+                            }
+                            input.append(sampleBuffer)
                         }
-                        input.append(sampleBuffer)
                     }
                 }
                 vIdx += 1
@@ -426,54 +433,57 @@ enum TSRemuxer {
                     usleep(500)
                 }
 
-                var rawPayload = sample.payload
-                let dataLen = rawPayload.count
-                var blockBuffer: CMBlockBuffer?
-                let st = rawPayload.withUnsafeMutableBytes { rawPtr -> OSStatus in
-                    guard let baseAddr = rawPtr.baseAddress else { return -1 }
-                    var buf: CMBlockBuffer?
-                    let s1 = CMBlockBufferCreateWithMemoryBlock(
-                        allocator: kCFAllocatorDefault,
-                        memoryBlock: nil,
-                        blockLength: dataLen,
-                        blockAllocator: kCFAllocatorDefault,
-                        customBlockSource: nil,
-                        offsetToData: 0,
-                        dataLength: dataLen,
-                        flags: 0,
-                        blockBufferOut: &buf
-                    )
-                    guard s1 == kCMBlockBufferNoErr, let created = buf else { return s1 }
-                    let s2 = CMBlockBufferReplaceDataBytes(
-                        with: baseAddr,
-                        blockBuffer: created,
-                        offsetIntoDestination: 0,
-                        dataLength: dataLen
-                    )
-                    blockBuffer = created
-                    return s2
-                }
+                autoreleasepool {
+                    var rawPayload = sample.payload
+                    let dataLen = rawPayload.count
+                    var blockBuffer: CMBlockBuffer?
+                    let st = rawPayload.withUnsafeMutableBytes { rawPtr -> OSStatus in
+                        guard let baseAddr = rawPtr.baseAddress else { return -1 }
+                        var buf: CMBlockBuffer?
+                        let s1 = CMBlockBufferCreateWithMemoryBlock(
+                            allocator: kCFAllocatorDefault,
+                            memoryBlock: nil,
+                            blockLength: dataLen,
+                            blockAllocator: kCFAllocatorDefault,
+                            customBlockSource: nil,
+                            offsetToData: 0,
+                            dataLength: dataLen,
+                            flags: 0,
+                            blockBufferOut: &buf
+                        )
+                        guard s1 == kCMBlockBufferNoErr, let created = buf else { return s1 }
+                        let s2 = CMBlockBufferReplaceDataBytes(
+                            with: baseAddr,
+                            blockBuffer: created,
+                            offsetIntoDestination: 0,
+                            dataLength: dataLen
+                        )
+                        blockBuffer = created
+                        return s2
+                    }
 
-                if st == kCMBlockBufferNoErr, let blockBuffer {
-                    let relPTS = max(0, sample.pts - basePTS)
-                    let ptsTime = CMTime(value: relPTS, timescale: 90_000)
-                    let duration = CMTime(value: 1024, timescale: CMTimeScale(sample.sampleRate))
-                    var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
-                    var sampleBuffer: CMSampleBuffer?
-                    var sampleSize = dataLen
-                    let sbStatus = CMSampleBufferCreateReady(
-                        allocator: kCFAllocatorDefault,
-                        dataBuffer: blockBuffer,
-                        formatDescription: aDesc,
-                        sampleCount: 1,
-                        sampleTimingEntryCount: 1,
-                        sampleTimingArray: &timing,
-                        sampleSizeEntryCount: 1,
-                        sampleSizeArray: &sampleSize,
-                        sampleBufferOut: &sampleBuffer
-                    )
-                    if sbStatus == noErr, let sampleBuffer {
-                        aInput.append(sampleBuffer)
+                    if st == kCMBlockBufferNoErr, let blockBuffer {
+                        let relPTS = max(lastAudioRelPTS + 1, sample.pts - basePTS)
+                        lastAudioRelPTS = relPTS
+                        let ptsTime = CMTime(value: relPTS, timescale: 90_000)
+                        let duration = CMTime(value: 1024, timescale: CMTimeScale(sample.sampleRate))
+                        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: ptsTime, decodeTimeStamp: .invalid)
+                        var sampleBuffer: CMSampleBuffer?
+                        var sampleSize = dataLen
+                        let sbStatus = CMSampleBufferCreateReady(
+                            allocator: kCFAllocatorDefault,
+                            dataBuffer: blockBuffer,
+                            formatDescription: aDesc,
+                            sampleCount: 1,
+                            sampleTimingEntryCount: 1,
+                            sampleTimingArray: &timing,
+                            sampleSizeEntryCount: 1,
+                            sampleSizeArray: &sampleSize,
+                            sampleBufferOut: &sampleBuffer
+                        )
+                        if sbStatus == noErr, let sampleBuffer {
+                            aInput.append(sampleBuffer)
+                        }
                     }
                 }
                 aIdx += 1
