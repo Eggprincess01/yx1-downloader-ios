@@ -5,13 +5,13 @@ import Photos
 
 enum TSRemuxError: LocalizedError {
     case invalidInput
-    case noH264VideoFound
+    case noH264VideoFound(String)
     case writerFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .invalidInput: return "無法讀取來源 TS 檔案"
-        case .noH264VideoFound: return "未偵測到 H.264 視訊軌"
+        case .noH264VideoFound(let detail): return "未偵測到 H.264 視訊軌（\(detail)）"
         case .writerFailed(let msg): return "MP4 封裝失敗：\(msg)"
         }
     }
@@ -56,6 +56,7 @@ enum TSRemuxer {
         var videoPID: UInt16?
         var pesBuffer = Data()
         var currentPTS: Int64?
+        var fallbackPTS: Int64 = 0
 
         var sps: Data?
         var pps: Data?
@@ -76,7 +77,9 @@ enum TSRemuxer {
                     frameNALUs.append(nalu)
                 }
             }
-            if !frameNALUs.isEmpty, let pts = currentPTS {
+            if !frameNALUs.isEmpty {
+                let pts = currentPTS ?? fallbackPTS
+                fallbackPTS += 3000
                 accessUnits.append((pts, frameNALUs))
             }
             pesBuffer.removeAll(keepingCapacity: true)
@@ -110,11 +113,22 @@ enum TSRemuxer {
             if afc == 1 || afc == 3, payloadIdx < pktStart + 188 {
                 let payloadEnd = pktStart + 188
                 if pid == 0x0000 && pmtPID == nil {
-                    // PAT
+                    // PAT：跳過 program_number == 0 (NIT)，尋找第一個實際節目的 PMT PID
                     let ptrField = pusi ? Int(bytes[payloadIdx]) + 1 : 0
                     let sec = payloadIdx + ptrField
-                    if sec + 12 < payloadEnd {
-                        pmtPID = (UInt16(bytes[sec + 10] & 0x1F) << 8) | UInt16(bytes[sec + 11])
+                    if sec + 8 < payloadEnd {
+                        let sectionLen = Int(bytes[sec + 1] & 0x0F) << 8 | Int(bytes[sec + 2])
+                        var pos = sec + 8
+                        let endPos = min(payloadEnd, sec + 3 + sectionLen - 4)
+                        while pos + 4 <= endPos {
+                            let progNum = UInt16(bytes[pos]) << 8 | UInt16(bytes[pos + 1])
+                            let candidatePID = (UInt16(bytes[pos + 2] & 0x1F) << 8) | UInt16(bytes[pos + 3])
+                            if progNum != 0 {
+                                pmtPID = candidatePID
+                                break
+                            }
+                            pos += 4
+                        }
                     }
                 } else if let pmt = pmtPID, pid == pmt && videoPID == nil {
                     // PMT
@@ -136,7 +150,16 @@ enum TSRemuxer {
                             pos += 5 + esInfoLen
                         }
                     }
-                } else if let vPID = videoPID, pid == vPID {
+                }
+
+                // 備援偵測：若 PAT/PMT 未帶出，直接由 PES Video Stream ID (0xE0...0xEF) 鎖定視訊 PID
+                if videoPID == nil && pusi && payloadIdx + 4 <= payloadEnd &&
+                   bytes[payloadIdx] == 0x00 && bytes[payloadIdx + 1] == 0x00 && bytes[payloadIdx + 2] == 0x01 &&
+                   (0xE0...0xEF).contains(bytes[payloadIdx + 3]) {
+                    videoPID = pid
+                }
+
+                if let vPID = videoPID, pid == vPID {
                     if pusi {
                         flushPES()
                         if payloadIdx + 9 <= payloadEnd &&
@@ -151,7 +174,7 @@ enum TSRemuxer {
                                 pesBuffer.append(contentsOf: bytes[esStart..<payloadEnd])
                             }
                         }
-                    } else if currentPTS != nil {
+                    } else if !pesBuffer.isEmpty || currentPTS != nil {
                         pesBuffer.append(contentsOf: bytes[payloadIdx..<payloadEnd])
                     }
                 }
@@ -162,7 +185,8 @@ enum TSRemuxer {
         flushPES()
 
         guard let spsData = sps, let ppsData = pps, !accessUnits.isEmpty else {
-            throw TSRemuxError.noH264VideoFound
+            let detail = "pmt=\(pmtPID.map(String.init) ?? "nil"), vid=\(videoPID.map(String.init) ?? "nil"), sps=\(sps != nil), pps=\(pps != nil), frames=\(accessUnits.count)"
+            throw TSRemuxError.noH264VideoFound(detail)
         }
 
         // 建立 CMVideoFormatDescription
